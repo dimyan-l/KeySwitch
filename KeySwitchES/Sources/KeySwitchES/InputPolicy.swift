@@ -35,8 +35,9 @@ enum InputPolicy {
         // reading (even followed by sentence punctuation like '.' or ',') or a confident
         // Cyrillic n-gram reading when the typed token clearly isn't a domain or code identifier.
         let isPurePunctuationSuffix = plan.suffix.allSatisfy { !$0.isLetter && !$0.isNumber }
-        let isCyrillicTarget = plan.decision.convert && isPurePunctuationSuffix && !plan.alternativeWord.isEmpty
-            && plan.alternativeWord.unicodeScalars.allSatisfy {
+        let altTrimmed = String(plan.alternativeWord.reversed().drop(while: { !$0.isLetter && !$0.isNumber }).reversed())
+        let isCyrillicTarget = plan.decision.convert && isPurePunctuationSuffix && !altTrimmed.isEmpty
+            && altTrimmed.unicodeScalars.allSatisfy {
                 (0x0400...0x04FF).contains($0.value) || $0 == "-"
             }
         guard isCyrillicTarget else { return true }
@@ -54,9 +55,11 @@ enum InputPolicy {
     /// reading is the dictionary word "следующий" ('.' is the key of 'ю'). A known domain
     /// ending ("b.kz") still wins: that token is far more likely an address.
     private static func isClearCyrillicWord(_ plan: CorrectionPlan) -> Bool {
-        guard plan.decision.convert, plan.decision.reason == "other-dict", plan.suffix.isEmpty, plan.prefix.isEmpty,
-              plan.alternativeWord.count >= 4,
-              plan.alternativeWord.unicodeScalars.allSatisfy({ (0x0400...0x04FF).contains($0.value) }) else { return false }
+        let altTrimmed = String(plan.alternativeWord.reversed().drop(while: { !$0.isLetter && !$0.isNumber }).reversed())
+        let isPurePunctuationSuffix = plan.suffix.allSatisfy { !$0.isLetter && !$0.isNumber }
+        guard plan.decision.convert, plan.decision.reason == "other-dict", isPurePunctuationSuffix, plan.prefix.isEmpty,
+              altTrimmed.count >= 4,
+              altTrimmed.unicodeScalars.allSatisfy({ (0x0400...0x04FF).contains($0.value) }) else { return false }
         let last = plan.currentWord.lowercased().split(separator: ".").last.map(String.init) ?? ""
         return !domainOrCodeExtensions.contains(last)
     }

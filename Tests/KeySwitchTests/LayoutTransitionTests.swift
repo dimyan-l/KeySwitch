@@ -172,6 +172,8 @@ final class LayoutTransitionTests: XCTestCase {
         let russian = LanguageModel(lang: .ru)
         english.add("hello", score: 8)
         russian.add("привет", score: 8)
+        russian.add("работа", score: 8)
+        russian.add("люблю", score: 8)
         let classifier = Classifier(models: [.en: english, .ru: russian])
         func repair(_ word: String) -> CaretFix.Plan? {
             CaretFix.plan(token: word, classifier: classifier, mixed: { layouts.repairMixedWord($0, classifier: classifier) },
@@ -180,6 +182,8 @@ final class LayoutTransitionTests: XCTestCase {
 
         XCTAssertEqual(repair("приdtn")?.choices, ["привет"])
         XCTAssertEqual(repair("heддщ")?.choices, ["hello"])
+        XCTAssertEqual(repair("ра,jnf")?.choices, ["работа"])
+        XCTAssertEqual(repair("лю,k.")?.choices, ["люблю"])
         XCTAssertNil(repair("прod"))
     }
     func testNavigationAndSymbolsDoNotReclassifyAnExistingTokenSuffix() throws {
@@ -602,5 +606,110 @@ final class LayoutTransitionTests: XCTestCase {
         let engine = engine(layouts: layouts)
         XCTAssertTrue(engine.selectInputSource(.ru))
         XCTAssertFalse(engine.inputSourceDidChange(to: ru.id), "KeySwitch's own UI switch is not external")
+    }
+
+    func testOpeningBracketAllowsWordTrackingAndPunctuationRuleDoesNotBlockBareWord() throws {
+        let engine = try wrongLayoutEngine(["привет"])
+        let openParen = key(25, text: "(")
+        openParen.flags = .maskShift
+        XCTAssertTrue(passes(openParen, through: engine))
+        for code: UInt16 in [5, 4, 11, 2, 17, 45] { XCTAssertTrue(passes(key(code), through: engine)) }
+        XCTAssertFalse(passes(key(49), through: engine), "(ghbdtn must convert to (привет")
+        settle(engine)
+
+        // Undoing "'nj" ("это") must block "'nj", NOT "nj" ("то").
+        let engine2 = try wrongLayoutEngine(["это", "то"])
+        for code: UInt16 in [39, 45, 38] { XCTAssertTrue(passes(key(code), through: engine2)) }
+        XCTAssertFalse(passes(key(49), through: engine2))
+        settle(engine2)
+        engine2.manualFix()
+        settle(engine2)
+        XCTAssertTrue(engine2.store.rules.blocks("'nj", lang: .en, kind: .layout))
+        XCTAssertFalse(engine2.store.rules.blocks("nj", lang: .en, kind: .layout))
+    }
+
+    func testClickReleasesBufferedKeysAndCommandSpacePassesDuringBusy() throws {
+        let (en, ru) = try sources()
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { en })
+        let queue = DispatchQueue(label: "test.release-on-click")
+        queue.suspend()
+        let engine = engine(layouts: layouts, typer: Typer(queue: queue, eventSink: { _ in }))
+
+        // Mouse click during busy releases buffered keys via postBeforeCurrentEvent.
+        engine.perform([.backspace(1), .text("x")])
+        XCTAssertFalse(passes(key(0, text: "a"), through: engine))
+        var releasedCodes: [Int64] = []
+        let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+        XCTAssertNotNil(engine.handle(type: .leftMouseDown, event: click) { ev in
+            releasedCodes.append(ev.getIntegerValueField(.keyboardEventKeycode))
+        })
+        XCTAssertEqual(releasedCodes, [0])
+        XCTAssertFalse(engine.isTyping)
+
+        // ⌘Space during busy cancels rewrite and passes through to WindowServer.
+        engine.perform([.backspace(1), .text("x")])
+        let cmdSpace = key(49, text: " ")
+        cmdSpace.flags = .maskCommand
+        XCTAssertTrue(passes(cmdSpace, through: engine))
+        XCTAssertFalse(engine.isTyping)
+        queue.resume()
+    }
+
+    // MARK: - Words before a fixed word go along with it (cautious mode)
+
+    /// Types `keys` (Space = 49) into an engine with the bundled dictionaries and returns the text
+    /// the field would hold: physical keys that pass through plus everything KeySwitch retypes.
+    private func typedText(_ keys: [UInt16]) throws -> String {
+        let (en, ru) = try sources()
+        var current = en
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { current }, requestSource: { ref in
+            current = ru.ref.map { CFEqual(ref, $0) } == true ? ru : en
+            return noErr
+        })
+        var field: [Character] = []
+        let lock = NSLock()
+        let typer = Typer(eventSink: { event in
+            guard event.type == .keyDown else { return }
+            lock.lock(); defer { lock.unlock() }
+            switch event.getIntegerValueField(.keyboardEventKeycode) {
+            case 51: if !field.isEmpty { field.removeLast() }
+            case 49: field.append(" ")
+            default: field.append(contentsOf: self.text(event))
+            }
+        })
+        let engine = engine(layouts: layouts, typer: typer, settings: { $0.cautiousMode = true })
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        engine.classifier = try Classifier.load(dictionaryDir: root.appendingPathComponent("Resources/Dictionaries"),
+                                                userDir: nil, learned: [:])
+        for code in keys {
+            let event = key(code)
+            let shown = code == 49 ? " " : layouts.string([Stroke(keyCode: code, shift: false, caps: false, keyboardType: nil)],
+                                                          layout: current.layout)
+            if passes(event, through: engine) {
+                lock.lock(); field.append(contentsOf: shown); lock.unlock()
+            }
+            let deadline = Date().addingTimeInterval(2)
+            while engine.isTyping, Date() < deadline {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+            }
+        }
+        lock.lock(); defer { lock.unlock() }
+        return String(field)
+    }
+
+    func testCautiousModePullsLoneLetterAlongWithFixedWord() throws {
+        // "z ujnjd" = "я готов": "z" alone stays, the next word takes it along.
+        XCTAssertEqual(try typedText([6, 49, 32, 38, 45, 38, 2, 49]), "я готов ")
+    }
+
+    func testCautiousModePullsTwoPreviousWordsAlong() throws {
+        // "lf d wtkjv" = "да в целом": both kept words go along with the confident fix.
+        XCTAssertEqual(try typedText([37, 3, 49, 2, 49, 13, 17, 40, 38, 9, 49]), "да в целом ")
+    }
+
+    func testRealEnglishLetterIsNotPulledAlong() throws {
+        // "a" is an English word: "a ujnjd" fixes only the second word.
+        XCTAssertEqual(try typedText([0, 49, 32, 38, 45, 38, 2, 49]), "a готов ")
     }
 }

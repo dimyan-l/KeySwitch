@@ -97,8 +97,9 @@ final class UserStore {
         var pinned: [String] = []
         var rules: [UserRule] = []
         var rulesSeededFrom032 = false
+        var taught: [TaughtFix] = []
 
-        private enum CodingKeys: String, CodingKey { case learned, pinned, rules, rulesSeededFrom032 }
+        private enum CodingKeys: String, CodingKey { case learned, pinned, rules, rulesSeededFrom032, taught }
 
         init() {}
 
@@ -108,6 +109,7 @@ final class UserStore {
             pinned = try values.decodeIfPresent([String].self, forKey: .pinned) ?? []
             rules = try values.decodeIfPresent([UserRule].self, forKey: .rules) ?? []
             rulesSeededFrom032 = try values.decodeIfPresent(Bool.self, forKey: .rulesSeededFrom032) ?? false
+            taught = try values.decodeIfPresent([TaughtFix].self, forKey: .taught) ?? []
         }
     }
 
@@ -165,6 +167,7 @@ final class UserStore {
         return try JSONDecoder().decode(Payload.self, from: JSONSerialization.data(withJSONObject: object))
     }
     private(set) var rules = RuleBook()
+    private(set) var taughtFixes: [String: TaughtFix] = [:]
     private(set) var saveError: String?
     private var canSave = true
 
@@ -188,6 +191,7 @@ final class UserStore {
             }
         }
         rules = RuleBook(payload.rules)
+        for fix in payload.taught.sorted(by: { $0.modified < $1.modified }) { taughtFixes[fix.id] = fix }
         seedBundledRules()
         seedCustomLists()
     }
@@ -219,6 +223,24 @@ final class UserStore {
         save()
     }
 
+    func taughtFix(_ word: String, lang: Lang) -> TaughtFix? {
+        taughtFixes[TaughtFix.key(word, lang)]
+    }
+
+    func addTaughtFix(_ fix: TaughtFix) {
+        var fix = fix
+        fix.word = normalizeWord(fix.word)
+        guard !fix.word.isEmpty, fix.word.count <= 64, !fix.result.isEmpty,
+              !fix.word.contains(where: \.isWhitespace), !fix.result.contains(where: \.isWhitespace) else { return }
+        taughtFixes[fix.id] = fix
+        save()
+    }
+
+    func removeTaughtFix(_ word: String, lang: Lang) {
+        guard taughtFixes.removeValue(forKey: TaughtFix.key(word, lang)) != nil else { return }
+        save()
+    }
+
     func learn(_ word: String, lang: Lang) {
         let w = normalizeWord(word)
         guard !w.isEmpty else { return }
@@ -236,21 +258,20 @@ final class UserStore {
     private func save() {
         guard canSave else { return }
         payload.rules = rules.all
-        let data: Data
-        do {
-            let known = try JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as! [String: Any]
-            var object = originalPayload
-            object.merge(known) { _, current in current }
-            object["localFormat"] = "referenceDate-v1"
-            data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        } catch {
-            saveError = "No se pudo preparar learned.json"
-            return
-        }
+        payload.taught = taughtFixes.values.sorted { ($0.modified, $0.id) < ($1.modified, $1.id) }
+        let payloadSnapshot = payload
+        let originalSnapshot = originalPayload
         let url = self.url
-        // Called from the keyboard tap: never block typing on disk I/O.
         UserStore.ioQueue.async { [weak self] in
             do {
+                let encoded = try JSONEncoder().encode(payloadSnapshot)
+                guard let known = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                var object = originalSnapshot
+                object.merge(known) { _, current in current }
+                object["localFormat"] = "referenceDate-v1"
+                let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
                 try data.write(to: url, options: .atomic)
                 DispatchQueue.main.async { self?.saveError = nil }
             } catch {

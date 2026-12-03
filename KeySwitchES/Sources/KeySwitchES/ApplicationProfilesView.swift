@@ -54,7 +54,10 @@ struct ApplicationProfilesView: View {
                 set: { setMode($0, for: id) }
             )) {
                 ForEach(ApplicationCorrectionMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
+                    let isDefaultOff = mode == .inherit
+                        && settings.applicationModes[id] == nil
+                        && settings.applicationMode(for: id) == .off
+                    Text(isDefaultOff ? "Por omisión (Desactivado)" : mode.title).tag(mode)
                 }
             }.labelsHidden().frame(width: 210).help("Modo actual: \(settings.applicationMode(for: id).title)")
         }.padding(.vertical, 3)

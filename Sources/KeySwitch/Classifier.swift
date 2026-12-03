@@ -89,8 +89,8 @@ final class LanguageModel {
     }
 
     func trainNgrams() {
-        var tri = [String: Float](minimumCapacity: 300_000)
-        var ctx = [String: Float](minimumCapacity: 40_000)
+        var tri = [String: Float](minimumCapacity: 24_000)
+        var ctx = [String: Float](minimumCapacity: 2_000)
         for (w, s) in words {
             let t = Array("^^" + w + "$")
             for i in 2..<t.count {
@@ -267,12 +267,33 @@ final class Classifier {
     /// At a word boundary, keep leading/trailing punctuation runs when the inner
     /// reading is a clear correction and the full alternative is not a known word.
     func plan(current: String, alternative: String, currentLang: Lang, contextLang: Lang? = nil) -> CorrectionPlan {
-        let full = decide(current: current, alternative: alternative, currentLang: currentLang, contextLang: contextLang)
         let currentChars = Array(current)
         let alternativeChars = Array(alternative)
         guard currentChars.count == alternativeChars.count else {
-            return CorrectionPlan(currentWord: current, alternativeWord: alternative, suffix: "", decision: full)
+            return CorrectionPlan(currentWord: current, alternativeWord: alternative, suffix: "",
+                                  decision: decide(current: current, alternative: alternative,
+                                                   currentLang: currentLang, contextLang: contextLang))
         }
+        let paired = Array(zip(currentChars, alternativeChars))
+        let prefixCount = paired.prefix(while: Self.isLiteralPunctuation).count
+        let suffixCount = paired.dropFirst(prefixCount).reversed().prefix(while: Self.isLiteralPunctuation).count
+        let body = prefixCount..<(currentChars.count - suffixCount)
+        let inner = planWord(current: String(currentChars[body]), alternative: String(alternativeChars[body]),
+                             currentLang: currentLang, contextLang: contextLang)
+        return CorrectionPlan(prefix: String(currentChars.prefix(prefixCount)) + inner.prefix,
+                              currentWord: inner.currentWord, alternativeWord: inner.alternativeWord,
+                              suffix: inner.suffix + String(currentChars.suffix(suffixCount)), decision: inner.decision)
+    }
+
+    private static func isLiteralPunctuation(_ pair: (Character, Character)) -> Bool {
+        let (typed, alternate) = pair
+        return (typed.isPunctuation || typed.isSymbol) && !alternate.isLetter && typed == alternate
+    }
+
+    private func planWord(current: String, alternative: String, currentLang: Lang, contextLang: Lang?) -> CorrectionPlan {
+        let full = decide(current: current, alternative: alternative, currentLang: currentLang, contextLang: contextLang)
+        let currentChars = Array(current)
+        let alternativeChars = Array(alternative)
         let fullAlt = models[currentLang.other]?.core(normalizeWord(alternative)) ?? ""
         let fullAltKnown = models[currentLang.other]?.score(fullAlt) != nil
 
@@ -339,6 +360,20 @@ final class Classifier {
         let ngo = oth.ngramScore(wo)
         let ngc: Float = curOK ? cur.ngramScore(wc) : -9
         return ngo > -2.5 && ngo - ngc >= 0.4
+    }
+
+    /// Whether a word before a confidently converted one goes along with it.
+    /// Cautious mode takes only words the classifier converts on its own, plus a lone
+    /// letter that is no word where it was typed but a common one in the other layout
+    /// ("z" → "я", "d" → "в"): on its own it is never converted ("single-letter").
+    func shouldPullAlong(current: String, alternative: String, currentLang: Lang, cautious: Bool) -> Bool {
+        guard cautious else { return shouldRetroFix(current: current, alternative: alternative, currentLang: currentLang) }
+        if decide(current: current, alternative: alternative, currentLang: currentLang).convert { return true }
+        guard let cur = models[currentLang], let oth = models[currentLang.other] else { return false }
+        let wc = cur.core(normalizeWord(current))
+        let wo = oth.core(normalizeWord(alternative))
+        guard wo.count == 1, oth.isWord(wo), let so = oth.score(wo), so >= 5.0 else { return false }
+        return !cur.isWord(wc) || cur.score(wc) == nil
     }
 
     /// A previous word ("z" before "ghbdtn", or an ambiguous/non-dict word) is converted

@@ -30,10 +30,18 @@ enum CaretFix {
         let lead = chars.prefix { !$0.isLetter }.count
         let trail = chars.reversed().prefix { !$0.isLetter }.count
         if cyrillic && chars.contains(where: { $0.isASCII && $0.isLetter }) {
-            let word = String(chars[lead..<(chars.count - trail)])
-            guard let repaired = mixed(word) else { return nil }
-            return Plan(dropFirst: lead, dropLast: trail, word: word, choices: [repaired.text],
-                        flip: repaired.text, target: repaired.language, learnFlip: true)
+            var options: [(first: Int, last: Int)] = []
+            for first in 0...lead { for last in 0...trail { options.append((first, last)) } }
+            options.sort { ($0.first + $0.last, $0.first) < ($1.first + $1.last, $1.first) }
+            for option in options {
+                let candidate = String(chars[option.first..<(chars.count - option.last)])
+                if let repaired = mixed(candidate) {
+                    return Plan(dropFirst: option.first, dropLast: option.last, word: candidate,
+                                choices: [repaired.text], flip: repaired.text,
+                                target: repaired.language, learnFlip: true)
+                }
+            }
+            return nil
         }
 
         // Keep edge punctuation inside the word only when that reading is a real word

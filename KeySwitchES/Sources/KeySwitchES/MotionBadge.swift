@@ -7,8 +7,8 @@ final class MotionBadge {
     private var position: CGFloat = 0
     private var start: CGFloat = 0
     private var target: CGFloat = 0
-    private var began = Date.distantPast
-    private var pulseBegan = Date.distantPast
+    private var began: TimeInterval = -.infinity
+    private var pulseBegan: TimeInterval = -.infinity
     private var pulseColor = NSColor.systemGreen
     private var timer: Timer?
     private var language: Lang?
@@ -39,11 +39,11 @@ final class MotionBadge {
         if language == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             position = target
             start = position
-            began = .distantPast
+            began = -.infinity
             render()
         } else {
             start = position
-            began = Date()
+            began = ProcessInfo.processInfo.systemUptime
             animate()
         }
     }
@@ -54,7 +54,7 @@ final class MotionBadge {
     private func pulse(_ color: NSColor) {
         guard !paused, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         pulseColor = color
-        pulseBegan = Date()
+        pulseBegan = ProcessInfo.processInfo.systemUptime
         animate()
     }
 
@@ -66,11 +66,12 @@ final class MotionBadge {
     }
 
     private func tick() {
-        let elapsed = Date().timeIntervalSince(began)
+        let now = ProcessInfo.processInfo.systemUptime
+        let elapsed = now - began
         let t = CGFloat(min(1, max(0, elapsed / duration)))
         position = start + (target - start) * t * t * (3 - 2 * t)
         render()
-        if elapsed >= duration && Date().timeIntervalSince(pulseBegan) >= 0.26 {
+        if elapsed >= duration && now - pulseBegan >= 0.26 {
             timer?.invalidate()
             timer = nil
         }
@@ -82,7 +83,7 @@ final class MotionBadge {
         let other = second.label
         let isPaused = paused
         let known = language != nil
-        let age = Date().timeIntervalSince(pulseBegan)
+        let age = ProcessInfo.processInfo.systemUptime - pulseBegan
         let pulse = !isPaused && age >= 0 && age < 0.26 ? sin(age / 0.26 * .pi) : 0
         let color = pulseColor
         let image = NSImage(size: NSSize(width: 62, height: 22), flipped: false) { _ in

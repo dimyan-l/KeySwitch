@@ -75,8 +75,8 @@ final class LanguageModel {
     }
 
     func trainNgrams() {
-        var tri = [String: Float](minimumCapacity: 300_000)
-        var ctx = [String: Float](minimumCapacity: 40_000)
+        var tri = [String: Float](minimumCapacity: 24_000)
+        var ctx = [String: Float](minimumCapacity: 2_000)
         for (w, s) in words {
             let t = Array("^^" + w + "$")
             for i in 2..<t.count {

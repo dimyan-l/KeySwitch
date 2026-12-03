@@ -24,6 +24,7 @@ final class CaretFixTests: XCTestCase {
         }
         XCTAssertEqual(CaretWordRange.find(in: "ghbdtn, rfr", caretUTF16: 7, extra: extra)?.word, "ghbdtn,")
         XCTAssertEqual(CaretWordRange.find(in: "z ult", caretUTF16: 1, extra: extra)?.word, "z")
+        XCTAssertEqual(CaretWordRange.find(in: "ра,jnf тут", caretUTF16: 3, extra: extra)?.word, "ра,jnf")
     }
 
     func testCyrillicWordNeverAbsorbsPunctuation() {
