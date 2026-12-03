@@ -1,3 +1,4 @@
+import Carbon
 import XCTest
 import CoreGraphics
 @testable import KeySwitch
@@ -174,5 +175,189 @@ final class TaughtFixTests: XCTestCase {
         XCTAssertEqual(backspaces, typedWord.count - common)
         XCTAssertEqual(typed, String(taughtWord.dropFirst(common)))
         XCTAssertEqual(engine.recentCorrection(producing: taughtWord)?.original, typedWord)
+    }
+
+    private func sources() throws -> (en: KeyboardLayouts.Source, ru: KeyboardLayouts.Source) {
+        let properties = [kTISPropertyInputSourceCategory as String: kTISCategoryKeyboardInputSource as String]
+        let refs = TISCreateInputSourceList(properties as CFDictionary, true)?.takeRetainedValue() as? [TISInputSource] ?? []
+        let supportedIDs: Set<String> = ["com.apple.keylayout.US", "com.apple.keylayout.ABC", "com.apple.keylayout.Russian"]
+        let list = refs.compactMap { ref -> KeyboardLayouts.Source? in
+            guard let ptr = TISGetInputSourceProperty(ref, kTISPropertyInputSourceID),
+                  let id = Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue() as? String,
+                  supportedIDs.contains(id) else { return nil }
+            return KeyboardLayouts.makeSource(ref)
+        }
+        return (
+            try XCTUnwrap(list.first { ["com.apple.keylayout.US", "com.apple.keylayout.ABC"].contains($0.id) && $0.layout != nil }),
+            try XCTUnwrap(list.first { $0.id == "com.apple.keylayout.Russian" && $0.layout != nil })
+        )
+    }
+
+    private func key(_ code: UInt16, text: String = "") -> CGEvent {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)!
+        let units = Array(text.utf16)
+        units.withUnsafeBufferPointer {
+            event.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress)
+        }
+        return event
+    }
+
+    private func passes(_ event: CGEvent, through engine: SwitchEngine) -> Bool {
+        engine.handle(type: .keyDown, event: event) != nil
+    }
+
+    func testEndOfWordRightOptionWithoutSpaceStillTeachesAndDoubleTapCancels() throws {
+        let (en, ru) = try sources()
+        var current = en
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { current }, requestSource: { _ in
+            current = current.id == en.id ? ru : en
+            return noErr
+        })
+        let suite = "test.taught.endword.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let store = UserStore(directory: makeDirectory(), bundledRulesURL: nil)
+        let typer = Typer(queue: DispatchQueue(label: "test.taught.endword"), eventSink: { _ in })
+        let engine = SwitchEngine(layouts: layouts, store: store, typer: typer, settings: settings, frontmostPID: { 123 })
+        engine.classifier = try Classifier.load(dictionaryDir: root.appendingPathComponent("Resources/Dictionaries"),
+                                                userDir: nil, learned: [:])
+
+        // Type "ghbdtn" -> tap Right Option -> click mouse (no Space!).
+        for code: UInt16 in [5, 4, 11, 2, 17, 45] {
+            XCTAssertTrue(passes(key(code), through: engine))
+        }
+        engine.manualFix()
+        let settled = expectation(description: "manual flip finished")
+        engine.afterTyping { settled.fulfill() }
+        wait(for: [settled], timeout: 2)
+        let click = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: .zero, mouseButton: .left)!
+        let clickResult1 = engine.handle(type: .leftMouseDown, event: click)
+        XCTAssertNotNil(clickResult1)
+        XCTAssertEqual(store.taughtFix("ghbdtn", lang: .en)?.result, "привет")
+
+        // Double Right Option flips back and must NOT teach.
+        current = en
+        store.removeTaughtFix("ghbdtn", lang: .en)
+        for code: UInt16 in [5, 4, 11, 2, 17, 45] {
+            XCTAssertTrue(passes(key(code), through: engine))
+        }
+        engine.manualFix()
+        let firstFlip = expectation(description: "first flip")
+        engine.afterTyping { firstFlip.fulfill() }
+        wait(for: [firstFlip], timeout: 2)
+        engine.manualFix()
+        let secondFlip = expectation(description: "second flip")
+        engine.afterTyping { secondFlip.fulfill() }
+        wait(for: [secondFlip], timeout: 2)
+        let clickResult2 = engine.handle(type: .leftMouseDown, event: click)
+        XCTAssertNotNil(clickResult2)
+        XCTAssertNil(store.taughtFix("ghbdtn", lang: .en))
+    }
+
+    func testTeachingPunctuatedAndNonDictWordsAndRuleOverrides() throws {
+        let store = UserStore(directory: makeDirectory(), bundledRulesURL: nil)
+        let (engine, _) = try makeEngine(store: store)
+
+        XCTAssertTrue(engine.teach(typed: ",fub", lang: .en, result: "баги", resultLang: .ru))
+        XCTAssertEqual(store.taughtFix(",fub", lang: .en)?.result, "баги")
+        XCTAssertTrue(engine.teach(typed: "[jnabrc", lang: .en, result: "хотфикс", resultLang: .ru))
+        XCTAssertEqual(store.taughtFix("[jnabrc", lang: .en)?.result, "хотфикс")
+
+        // Adding a blanket rule overrides taught fix; typing with settings disabled respects flags.
+        let (en, ru) = try sources()
+        let suite = "test.taught.rules.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        settings.autoEnabled = false
+        settings.spellEnabled = false
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { en })
+        let e2 = SwitchEngine(layouts: layouts, store: store, typer: Typer(eventSink: { _ in }),
+                              settings: settings, frontmostPID: { 123 })
+        e2.classifier = try Classifier.load(dictionaryDir: root.appendingPathComponent("Resources/Dictionaries"),
+                                            userDir: nil, learned: [:])
+        XCTAssertTrue(e2.teach(typed: "ghbdtn", lang: .en, result: "привет", resultLang: .ru))
+        XCTAssertTrue(e2.teach(typed: "превет", lang: .ru, result: "привет", resultLang: .ru))
+        // autoEnabled = false blocks taught layout flip.
+        for code: UInt16 in [5, 4, 11, 2, 17, 45] {
+            XCTAssertTrue(passes(key(code), through: e2))
+        }
+        XCTAssertTrue(passes(key(49), through: e2))
+
+        // autoEnabled = true, spellEnabled = false still runs taught typo fix unless blocked by store.rules.
+        settings.autoEnabled = true
+        let ruLayouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { ru })
+        let e3 = SwitchEngine(layouts: ruLayouts, store: store, typer: Typer(eventSink: { _ in }),
+                              settings: settings, frontmostPID: { 123 })
+        e3.classifier = e2.classifier
+        let ruCodes = try "превет".map { letter in
+            try XCTUnwrap((UInt16(0)...50).first {
+                ruLayouts.character(Stroke(keyCode: $0, shift: false, caps: false), layout: ru.layout) == String(letter)
+            })
+        }
+        for code in ruCodes {
+            XCTAssertTrue(passes(key(code), through: e3))
+        }
+        XCTAssertFalse(passes(key(49), through: e3))
+        let done = expectation(description: "taught typo fixed")
+        e3.afterTyping { done.fulfill() }
+        wait(for: [done], timeout: 2)
+
+        store.addRule("превет", lang: .ru, kind: .spell)
+        for code in ruCodes {
+            XCTAssertTrue(passes(key(code), through: e3))
+        }
+        XCTAssertTrue(passes(key(49), through: e3),
+                      "Explicit rule must block even a taught fix")
+    }
+
+    func testEndOfWordRightOptionFixesTypoAndTeachesItForNextSpace() throws {
+        let (en, ru) = try sources()
+        let suite = "test.taught.typo.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        settings.autoEnabled = true
+        settings.spellEnabled = false
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { ru })
+        let store = UserStore(directory: makeDirectory(), bundledRulesURL: nil)
+        var typed = ""
+        let typer = Typer(queue: DispatchQueue(label: "test.taught.typo"), eventSink: { event in
+            guard event.type == .keyDown else { return }
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == 51 || code == 49 { return }
+            var units = [UniChar](repeating: 0, count: 16)
+            var length = 0
+            event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+            typed += String(decoding: units.prefix(length), as: UTF16.self)
+        })
+        let engine = SwitchEngine(layouts: layouts, store: store, typer: typer, settings: settings, frontmostPID: { 123 })
+        engine.classifier = try Classifier.load(dictionaryDir: root.appendingPathComponent("Resources/Dictionaries"),
+                                                userDir: nil, learned: [:])
+        let ruCodes = try "превет".map { letter in
+            try XCTUnwrap((UInt16(0)...50).first {
+                layouts.character(Stroke(keyCode: $0, shift: false, caps: false), layout: ru.layout) == String(letter)
+            })
+        }
+        for code in ruCodes {
+            XCTAssertTrue(passes(key(code), through: engine))
+        }
+        engine.manualFix()
+        let first = expectation(description: "end-of-word typo fixed")
+        engine.afterTyping { first.fulfill() }
+        wait(for: [first], timeout: 2)
+        XCTAssertEqual(typed, "ивет")
+        XCTAssertEqual(store.taughtFix("превет", lang: .ru)?.result, "привет")
+
+        typed = ""
+        for code in ruCodes {
+            XCTAssertTrue(passes(key(code), through: engine))
+        }
+        XCTAssertFalse(passes(key(49), through: engine))
+        let second = expectation(description: "taught typo auto-fixes on space")
+        engine.afterTyping { second.fulfill() }
+        wait(for: [second], timeout: 2)
+        XCTAssertEqual(typed, "ивет")
     }
 }

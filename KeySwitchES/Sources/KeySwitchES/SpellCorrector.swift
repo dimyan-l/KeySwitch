@@ -51,18 +51,18 @@ enum SpellCorrector {
 
         var best: (word: String, score: Float, raw: Float)?
         var runnerUp: Float?
-        for (candidate, likely) in candidates(word, letters: model.letters, swapsOnly: shortWord, keepFirstLetter: true) {
-            guard let raw = model.score(candidate), raw >= minScore else { continue }
-            let score = raw + (likely ? likelyEditBonus : 0)
+        for (candidate, hit) in matchingCandidates(word, model: model, minScore: minScore,
+                                                  swapsOnly: shortWord, keepFirstLetter: true) {
+            let score = hit.raw + (hit.likely ? likelyEditBonus : 0)
             if let current = best {
                 if score > current.score {
                     runnerUp = current.score
-                    best = (candidate, score, raw)
+                    best = (candidate, score, hit.raw)
                 } else if score > (runnerUp ?? -.infinity) {
                     runnerUp = score
                 }
             } else {
-                best = (candidate, score, raw)
+                best = (candidate, score, hit.raw)
             }
         }
         guard let best else { return nil }
@@ -81,14 +81,12 @@ enum SpellCorrector {
         let word = normalizeWord(typed)
         guard (minLength...maxLength).contains(word.count), model.isWord(word),
               (model.score(word) ?? 0) < 3.0 else { return [] }
-        return candidates(word, letters: model.letters, swapsOnly: false)
-            .compactMap { candidate, likely -> (String, Float)? in
-                guard let score = model.score(candidate), score >= 3.0 else { return nil }
-                return (candidate, score + (likely ? likelyEditBonus : 0))
-            }
-            .sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
-            .prefix(max(0, limit))
-            .map(\.0)
+        let hits = matchingCandidates(word, model: model, minScore: 3.0, swapsOnly: false, keepFirstLetter: false)
+        let scored: [(String, Float)] = hits.map { candidate, hit in
+            (candidate, hit.raw + (hit.likely ? likelyEditBonus : 0))
+        }
+        let sorted = scored.sorted { $0.1 == $1.1 ? $0.0 < $1.0 : $0.1 > $1.1 }
+        return sorted.prefix(max(0, limit)).map(\.0)
     }
 
     /// Misspellings frequent enough to appear in the frequency lists themselves.
@@ -130,51 +128,62 @@ enum SpellCorrector {
         return dr <= 1 && abs(p.x - q.x) <= (dr == 0 ? 1.0 : 0.75)
     }
 
-    /// All words one edit away, flagged when the edit is a typical slip of the finger.
+    /// Dictionary hits one edit away, flagged when the edit is a typical slip of the finger.
+    /// Checking `model.score` inline avoids allocating ~1,000 non-word strings in a hash table.
     /// `keepFirstLetter`: automatic fixes never add or drop the first letter. A leading letter is
     /// usually a prefix or preposition of a real word ("сверить" is not "верить"), not a slip.
-    private static func candidates(_ word: String, letters: Set<Character>, swapsOnly: Bool,
-                                   keepFirstLetter: Bool = false) -> [String: Bool] {
+    private static func matchingCandidates(_ word: String, model: LanguageModel, minScore: Float,
+                                           swapsOnly: Bool, keepFirstLetter: Bool) -> [String: (raw: Float, likely: Bool)] {
         let chars = Array(word)
-        let alphabet = Array(letters)
-        var result: [String: Bool] = [:]
+        let alphabet = Array(model.letters)
+        var result: [String: (raw: Float, likely: Bool)] = [:]
         func add(_ s: [Character], likely: Bool) {
             let key = String(s)
-            result[key] = (result[key] ?? false) || likely
+            guard key != word, let raw = model.score(key), raw >= minScore else { return }
+            if let existing = result[key] {
+                if likely && !existing.likely { result[key] = (raw, true) }
+            } else {
+                result[key] = (raw, likely)
+            }
         }
+        var buf = chars
         for i in chars.indices where i + 1 < chars.count && chars[i] != chars[i + 1] {
-            var swap = chars
-            swap.swapAt(i, i + 1)
-            add(swap, likely: true)
+            buf.swapAt(i, i + 1)
+            add(buf, likely: true)
+            buf.swapAt(i, i + 1)
         }
         if !swapsOnly {
             for i in chars.indices {
                 // A doubled first letter ("ппривет") is still removed: deleting either copy gives the same word.
                 let dropsFirstLetter = keepFirstLetter && i == 0 && (chars.count < 2 || chars[1] != chars[0])
-                var deletion = chars
-                deletion.remove(at: i)
-                // Extra doubled letter or a neighbouring key pressed together with the right one.
-                let likely = (i > 0 && chars[i - 1] == chars[i]) || (i + 1 < chars.count && chars[i + 1] == chars[i])
-                    || (i > 0 && areNeighbours(chars[i - 1], chars[i]))
-                    || (i + 1 < chars.count && areNeighbours(chars[i + 1], chars[i]))
-                if !dropsFirstLetter { add(deletion, likely: likely) }
-                for letter in alphabet where letter != chars[i] {
-                    var replacement = chars
-                    replacement[i] = letter
-                    add(replacement, likely: areNeighbours(letter, chars[i]))
+                if !dropsFirstLetter {
+                    var deletion = chars
+                    deletion.remove(at: i)
+                    // Extra doubled letter or a neighbouring key pressed together with the right one.
+                    let likely = (i > 0 && chars[i - 1] == chars[i]) || (i + 1 < chars.count && chars[i + 1] == chars[i])
+                        || (i > 0 && areNeighbours(chars[i - 1], chars[i]))
+                        || (i + 1 < chars.count && areNeighbours(chars[i + 1], chars[i]))
+                    add(deletion, likely: likely)
                 }
+                let orig = buf[i]
+                for letter in alphabet where letter != orig {
+                    buf[i] = letter
+                    add(buf, likely: areNeighbours(letter, orig))
+                }
+                buf[i] = orig
             }
+            var insertion = [Character](repeating: "a", count: chars.count + 1)
             for i in (keepFirstLetter ? 1 : 0)...chars.count {
+                for j in 0..<i { insertion[j] = chars[j] }
+                for j in i..<chars.count { insertion[j + 1] = chars[j] }
                 for letter in alphabet {
-                    var insertion = chars
-                    insertion.insert(letter, at: i)
+                    insertion[i] = letter
                     // A missed doubled letter ("adress" → "address").
                     let likely = (i > 0 && chars[i - 1] == letter) || (i < chars.count && chars[i] == letter)
                     add(insertion, likely: likely)
                 }
             }
         }
-        result.removeValue(forKey: word)
         return result
     }
 }

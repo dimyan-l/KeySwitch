@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AnyView(ApplicationProfilesView(model: model))
     }
     private var selectionMonitors: [Any] = []
+    private var webContentRequested: Set<pid_t> = []
     private var observers: [(NotificationCenter, NSObjectProtocol)] = []
     private var selectionGeneration: UInt64 = 0
     private var selectedWord: SelectedWord?
@@ -43,6 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastError: String?
     private var loadError: String?
     private var dictionaryLoadID: UInt64 = 0
+    private var userPaused = false
 
     // MARK: - Launch
 
@@ -55,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateStatusTitle()
         }
         preferences.model.reload = { [weak self] in self?.loadDictionaries() }
+        preferences.model.recheckPermissions = { [weak self] in self?.recheckPermissionsAndStart() }
         observe(NotificationCenter.default, .keySwitchClearClipboard) { [weak self] _ in self?.clipboard.clear() }
         statusItem = NSStatusBar.system.statusItem(withLength: 66)
         let menu = NSMenu()
@@ -75,18 +78,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.lastError = message
             self?.updateStatusTitle()
         }
-        engine.frontmostBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        engine.typer.updateFrontmostPID(NSWorkspace.shared.frontmostApplication?.processIdentifier)
-        lastExternalApp = NSWorkspace.shared.frontmostApplication
+        engine.onUserInput = { [weak self] in self?.dismissSelectionSuggestions() }
+        let launchApp = NSWorkspace.shared.frontmostApplication
+        engine.frontmostBundleID = launchApp?.bundleIdentifier
+        engine.typer.updateFrontmostPID(launchApp?.processIdentifier)
+        FocusToken.updateEnvironment(frontmostPID: launchApp?.processIdentifier, secureInput: SecureInput.isEnabled)
+        lastExternalApp = launchApp
 
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didActivateApplicationNotification) { [weak self] note in
             guard let self else { return }
             let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            FocusToken.updateEnvironment(frontmostPID: app?.processIdentifier, secureInput: SecureInput.isEnabled)
             self.engine.frontmostBundleID = app?.bundleIdentifier
             self.engine.typer.updateFrontmostPID(app?.processIdentifier)
             self.engine.cancelPendingTyping()
             self.dismissSelectionSuggestions()
             if let app, app.bundleIdentifier != Bundle.main.bundleIdentifier { self.lastExternalApp = app }
+        }
+        observe(NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification) { [weak self] _ in
+            self?.scheduleWakeRecovery()
         }
         observe(DistributedNotificationCenter.default(), NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String)) { [weak self] _ in
             self?.inputSourceDidChange()
@@ -97,11 +107,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clipboard.start()
         startEngineWhenTrusted()
         observeSelection()
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
-            self?.engine.typer.updateFrontmostPID(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            let app = NSWorkspace.shared.frontmostApplication
+            FocusToken.updateEnvironment(frontmostPID: app?.processIdentifier, secureInput: SecureInput.isEnabled)
+            self?.engine.typer.updateFrontmostPID(app?.processIdentifier)
             self?.secureInputDidChange()
             self?.inputSourceDidChange()
         }
+        timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         inputSourceTimer = timer
         if CommandLine.arguments.contains("--settings") { preferences.present() }
@@ -185,6 +198,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusTitle()
     }
 
+    private func scheduleWakeRecovery() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, !self.userPaused, !self.engine.isRunning,
+                  AXIsProcessTrusted(), CGPreflightListenEventAccess() else { return }
+            self.startEngine()
+        }
+    }
+
+    private func recheckPermissionsAndStart() {
+        guard !userPaused, !engine.isRunning,
+              AXIsProcessTrusted(), CGPreflightListenEventAccess() else { return }
+        permissionTimer?.invalidate()
+        permissionTimer = nil
+        startEngine()
+    }
+
     /// Standard menu commands keep text fields and the settings window keyboard accessible.
     private func installEditMenu() {
         let main = NSMenu()
@@ -230,7 +259,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func secureInputDidChange() {
-        guard secureInputState.observe(SecureInput.isEnabled) else { return }
+        let enabled = SecureInput.isEnabled
+        FocusToken.updateEnvironment(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                                     secureInput: enabled)
+        guard secureInputState.observe(enabled) else { return }
         KeyboardDiagnostics.record(.secureInputChanged)
         engine.cancelPendingTyping()
         dismissSelectionSuggestions()
@@ -283,16 +315,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func flipSelection() {
+    private func flipSelection(allowWebExposureRetry: Bool = true) {
         dismissSelectionSuggestions()
         let generation = selectionGeneration
         let source = layouts.current()
         guard let language = source.lang, layouts.hasBothLayouts else { return }
+        let activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        FocusToken.updateEnvironment(frontmostPID: activePID, secureInput: SecureInput.isEnabled)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let selected = SelectedWord.capture(includePhrases: true)
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.selectionGeneration == generation, !SecureInput.isEnabled else { return }
-                guard let selected, selected.isCurrent(), self.layouts.current().id == source.id else { return }
+                guard let selected else {
+                    if allowWebExposureRetry, let pid = activePID, self.webContentRequested.insert(pid).inserted {
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            _ = FocusToken.exposeWebContent(pid: pid)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                                guard let self, self.selectionGeneration == generation else { return }
+                                self.flipSelection(allowWebExposureRetry: false)
+                            }
+                        }
+                        return
+                    }
+                    NSSound.beep()
+                    return
+                }
+                guard selected.isCurrent(), self.layouts.current().id == source.id else { return }
                 let flipped = self.layouts.flipText(selected.text, from: language)
                 if flipped == selected.text {
                     if !self.layouts.select(language.other) { NSSound.beep() }
@@ -308,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Right ⌥ next to a word that was missed earlier: put the caret inside the word or at
     /// its edge, tap, and the word is re-read in the other layout (or a typo fix is offered).
-    private func fixWordAtCaret() {
+    private func fixWordAtCaret(allowWebExposureRetry: Bool = true) {
         dismissSelectionSuggestions()
         let generation = selectionGeneration
         guard engine.isRunning, AXIsProcessTrusted(), !SecureInput.isEnabled,
@@ -316,6 +364,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let source = layouts.current()
         guard let language = source.lang else { return }
         let extra = layouts.letterPunctuation
+        let activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        FocusToken.updateEnvironment(frontmostPID: activePID, secureInput: SecureInput.isEnabled)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let capture = SelectedWord.captureAtCaret(extra: extra)
             DispatchQueue.main.async { [weak self] in
@@ -323,7 +373,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                       !SecureInput.isEnabled, self.layouts.current().id == source.id,
                       !self.settings.isExcluded(self.engine.frontmostBundleID) else { return }
                 switch capture {
-                case .noWord, .unsupported:
+                case .noWord:
+                    return
+                case .unsupported:
+                    if allowWebExposureRetry, let pid = activePID, self.webContentRequested.insert(pid).inserted {
+                        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                            _ = FocusToken.exposeWebContent(pid: pid)
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                                guard let self, self.selectionGeneration == generation else { return }
+                                self.fixWordAtCaret(allowWebExposureRetry: false)
+                            }
+                        }
+                    }
                     return
                 case .word(let token):
                     guard let plan = CaretFix.plan(token: token.text, source: language, classifier: self.engine.classifier,
@@ -331,8 +392,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let selected = token.narrowed(dropFirst: plan.dropFirst, dropLast: plan.dropLast)
                     self.selectedWord = selected
                     let apply: (String) -> Void = { [weak self] choice in
-                        if self?.applySelectionSuggestion(choice, switchTo: choice == plan.flip ? plan.target : nil) == true {
-                            self?.learn(choice, from: plan)
+                        guard let self else { return }
+                        let switchTo: Lang? = choice == plan.flip ? plan.target : nil
+                        if self.applySelectionSuggestion(choice, switchTo: switchTo) {
+                            self.learn(choice, from: plan)
+                            let resultLang = switchTo ?? language
+                            self.engine.teach(typed: plan.word, lang: language, result: choice, resultLang: resultLang)
                         }
                     }
                     // No pop-up: the best variant is applied at once, another tap puts the word back.
@@ -347,11 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func observeSelection() {
-        let down = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown], handler: { [weak self] event in
-            guard event.cgEvent?.getIntegerValueField(.eventSourceUserData) != Typer.marker else { return }
-            self?.dismissSelectionSuggestions()
-        })
-        if let down { selectionMonitors.append(down) }
+        // Dismiss handled by engine.onUserInput
     }
 
     private func dismissSelectionSuggestions() {
@@ -368,9 +429,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         selectionGeneration &+= 1
         guard choice != selected.text else { NSSound.beep(); return false }
         engine.cancelPendingTyping()
-        guard selected.selectIfCaretCurrent(), selected.replaceDirectly(with: choice) else {
+        guard selected.selectIfCaretCurrent() else {
             NSSound.beep()
             return false
+        }
+        if !selected.replaceDirectly(with: choice) {
+            guard !SecureInput.isEnabled, choice.count <= 200 else {
+                NSSound.beep()
+                return false
+            }
+            engine.typer.updateFrontmostPID(selected.focus.pid)
+            engine.typer.run([.text(choice)], targetPID: selected.focus.pid)
         }
         if let target { layouts.select(target) }
         motion.acknowledgeCorrection()
@@ -449,9 +518,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let app = lastExternalApp, let id = app.bundleIdentifier {
             let entry = NSMenuItem(title: "Modo en \(app.localizedName ?? id)", action: nil, keyEquivalent: "")
             let modes = NSMenu()
-            let current = settings.applicationModes[id] ?? .inherit
+            let stored = settings.applicationModes[id]
+            let effective = settings.applicationMode(for: id)
+            let current = stored ?? .inherit
             for mode in ApplicationCorrectionMode.allCases {
-                let option = item(mode.title, #selector(setApplicationMode(_:)), checked: mode == current)
+                let title = (mode == .inherit && stored == nil && effective == .off)
+                    ? "Por omisión (Desactivado)" : mode.title
+                let option = item(title, #selector(setApplicationMode(_:)), checked: mode == current)
                 option.representedObject = [id, mode.rawValue]
                 modes.addItem(option)
             }
@@ -493,10 +566,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleSpell() { settings.spellEnabled.toggle(); preferences.model.onChange(); preferences.model.refresh() }
     @objc private func toggleInterception() {
         if engine.isRunning {
+            userPaused = true
             engine.stop()
         } else if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() {
             lastError = "Concede Accesibilidad y Monitorización de entrada a esta copia de KeySwitch ES."
         } else if engine.start() {
+            userPaused = false
             lastError = nil
         } else {
             lastError = "macOS no pudo iniciar la captura de teclas. Reinicia KeySwitch ES."

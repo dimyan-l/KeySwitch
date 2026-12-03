@@ -184,6 +184,51 @@ final class KeyboardLayouts {
         return out
     }
 
+    /// Converts a selected phrase word-by-word when both Cyrillic and Latin words appear,
+    /// so fixing `"Привет друг, rfr ltkf?"` only flips `"rfr ltkf?"` instead of breaking `"Привет"`.
+    func flipPhrase(_ text: String, classifier: Classifier?) -> String {
+        let hasCyr = text.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        let hasLat = text.unicodeScalars.contains { (65...90).contains($0.value) || (97...122).contains($0.value) }
+        guard hasCyr, hasLat, hasBothLayouts, let classifier else { return flipText(text) }
+
+        var out = ""
+        var changed = false
+        var index = text.startIndex
+        while index < text.endIndex {
+            if text[index].isWhitespace {
+                let start = index
+                while index < text.endIndex, text[index].isWhitespace { index = text.index(after: index) }
+                out += text[start..<index]
+            } else {
+                let start = index
+                while index < text.endIndex, !text[index].isWhitespace { index = text.index(after: index) }
+                let token = String(text[start..<index])
+                let tokenCyr = token.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+                let tokenLat = token.unicodeScalars.contains { (65...90).contains($0.value) || (97...122).contains($0.value) }
+                if tokenCyr && tokenLat, let repaired = repairMixedWord(token, classifier: classifier) {
+                    out += repaired.text
+                    changed = true
+                } else if tokenCyr != tokenLat {
+                    let from: Lang = tokenCyr ? .ru : .en
+                    let alt = flipText(token)
+                    let plan = classifier.plan(current: token, alternative: alt, currentLang: from)
+                    if plan.decision.convert {
+                        out += plan.prefix + plan.alternativeWord + plan.suffix
+                        changed = true
+                    } else if classifier.leansTowardOther(current: plan.currentWord, alternative: plan.alternativeWord, currentLang: from) {
+                        out += alt
+                        changed = true
+                    } else {
+                        out += token
+                    }
+                } else {
+                    out += token
+                }
+            }
+        }
+        return changed ? out : flipText(text)
+    }
+
     /// Rebuild a Russian/English mixed word using the key behind each letter.
     /// Only an unambiguous dictionary result is offered on an explicit manual request.
     func repairMixedWord(_ word: String, classifier: Classifier?) -> (text: String, language: Lang)? {
@@ -207,6 +252,12 @@ final class KeyboardLayouts {
                 cyrillic = true
                 russian.append(letter)
                 english += character(stroke, layout: en.layout)
+            } else if !letter.isLetter, let stroke = enKeys[letter],
+                      let ruCh = Optional(character(stroke, layout: ru.layout)),
+                      ruCh.first?.isLetter == true {
+                latin = true
+                english.append(letter)
+                russian += ruCh
             } else {
                 return nil
             }

@@ -28,6 +28,40 @@ final class ClassifierTests: XCTestCase {
         XCTAssertEqual(plan.alternativeWord + plan.suffix, "датабаза")
     }
 
+    func testShortRussianAbbreviationsAreNotConfidentlyTurnedIntoEnglishJunk() throws {
+        let c = try classifier()
+        // Reverted by hand in real use: "пт" → "gn", "ец" → "tw", "дз" → "lp", "itq" → "шей".
+        for (typed, alternative, lang) in [("пт", "gn", Lang.ru), ("ец", "tw", .ru), ("ие", "bt", .ru),
+                                           ("дз", "lp", .ru), ("ксс", "rcc", .ru), ("itq", "шей", .en)] {
+            let d = c.decide(current: typed, alternative: alternative, currentLang: lang)
+            XCTAssertFalse(d.convert && d.confident, typed)
+            XCTAssertFalse(c.shouldPullAlong(current: typed, alternative: alternative, currentLang: lang, cautious: true), typed)
+        }
+        // A letter never becomes leading English punctuation: "ютуб" → ".ne,", "жим" → ";bv", "бсс" → ",cc".
+        for (typed, alternative) in [("ютуб", ".ne,"), ("жим", ";bv"), ("бсс", ",cc")] {
+            XCTAssertFalse(c.decide(current: typed, alternative: alternative, currentLang: .ru).convert, typed)
+        }
+        // Real short English words and jargon typed in the Russian layout are still fixed.
+        for (typed, alternative) in [("щл", "ok"), ("ащк", "for"), ("фзш", "api"), ("скь", "crm"), ("фзз", "app")] {
+            let d = c.decide(current: typed, alternative: alternative, currentLang: .ru)
+            XCTAssertTrue(d.convert && d.confident, typed)
+        }
+    }
+
+    func testLeadingLetterKeyPunctuationSpellsTheOtherWord() throws {
+        let c = try classifier()
+        for (typed, alternative) in [(";bv", "жим"), (",skf", "была")] {
+            let d = c.decide(current: typed, alternative: alternative, currentLang: .en)
+            XCTAssertTrue(d.convert && d.confident, typed)
+        }
+        // ",then" can be a stray comma before "then": only context turns it into "берут".
+        XCTAssertFalse(c.decide(current: ",then", alternative: "берут", currentLang: .en).convert)
+        XCTAssertTrue(c.decide(current: ",then", alternative: "берут", currentLang: .en, contextLang: .ru).convert)
+        for (typed, alternative) in [(".net", "ютуе"), (".env", "юутм"), (".js", "юоы"), ("[link", "хдштл")] {
+            XCTAssertFalse(c.decide(current: typed, alternative: alternative, currentLang: .en).convert, typed)
+        }
+    }
+
     func testLearnedWordsLoadWithoutPinnedField() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

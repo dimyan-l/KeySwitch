@@ -7,9 +7,48 @@ struct FocusToken {
     let pid: pid_t
     let element: AXUIElement
 
+    private static let envLock = NSLock()
+    private static var cachedFrontmostPID: pid_t?
+    private static var cachedSecureInput = false
+
+    static func updateEnvironment(frontmostPID: pid_t?, secureInput: Bool) {
+        envLock.lock()
+        cachedFrontmostPID = frontmostPID
+        cachedSecureInput = secureInput
+        envLock.unlock()
+    }
+
+    private static func resolveFrontmostPID() -> pid_t? {
+        if Thread.isMainThread {
+            let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            envLock.lock()
+            cachedFrontmostPID = pid
+            envLock.unlock()
+            return pid
+        }
+        envLock.lock()
+        let pid = cachedFrontmostPID
+        envLock.unlock()
+        return pid
+    }
+
+    private static func resolveSecureInput() -> Bool {
+        if Thread.isMainThread {
+            let enabled = SecureInput.isEnabled
+            envLock.lock()
+            cachedSecureInput = enabled
+            envLock.unlock()
+            return enabled
+        }
+        envLock.lock()
+        let enabled = cachedSecureInput
+        envLock.unlock()
+        return enabled
+    }
+
     static func capture(expectedPID: pid_t? = nil) -> FocusToken? {
-        guard !SecureInput.isEnabled,
-              let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+        guard !resolveSecureInput(),
+              let pid = resolveFrontmostPID(),
               expectedPID == nil || expectedPID == pid else { return nil }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
@@ -31,7 +70,7 @@ struct FocusToken {
 
     /// Excludes system Secure Input and Accessibility fields explicitly marked secure.
     var canReadText: Bool {
-        guard !SecureInput.isEnabled else { return false }
+        guard !Self.resolveSecureInput() else { return false }
         AXUIElementSetMessagingTimeout(element, 0.04)
         for key in [kAXSubroleAttribute, kAXRoleAttribute] {
             var value: CFTypeRef?
@@ -58,7 +97,7 @@ struct FocusToken {
               let found = preceding as? String,
               found.utf16.elementsEqual(text.utf16),
               let current = selectionRange(), current.location == caret.location, current.length == 0 else { return false }
-        return !SecureInput.isEnabled && isCurrent()
+        return !Self.resolveSecureInput() && isCurrent()
     }
 
     /// True when the caret sits between words: nothing or a space/punctuation before it and
@@ -120,7 +159,7 @@ struct FocusToken {
     }
 
     func isCurrent() -> Bool {
-        guard !SecureInput.isEnabled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return false }
+        guard !Self.resolveSecureInput(), Self.resolveFrontmostPID() == pid else { return false }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.15)
         var focused: CFTypeRef?

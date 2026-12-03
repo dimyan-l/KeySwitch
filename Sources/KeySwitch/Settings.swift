@@ -189,7 +189,9 @@ final class UserStore {
     private(set) var rules = RuleBook()
     /// Fixes you made with right ⌥, by `TaughtFix.id`.
     private(set) var taughtFixes: [String: TaughtFix] = [:]
-    private(set) var saveError: String?
+    private var learnedSaveError: String?
+    private var correctionsSaveError: String?
+    var saveError: String? { learnedSaveError ?? correctionsSaveError }
     private var canSave = true
     /// Replacements by normalized replacement text: the newest one for each word.
     private(set) var corrections: [String: CorrectionRecord] = [:]
@@ -207,14 +209,14 @@ final class UserStore {
         if cloudBlocked {
             canSave = false
             canSaveCorrections = false
-            saveError = "iCloudSync is enabled, but this build cannot safely sync learned.json. Use the upstream app to disable sync after backing up both local and iCloud KeySwitch folders, then relaunch. No local or cloud files were changed."
+            learnedSaveError = "iCloudSync is enabled, but this build cannot safely sync learned.json. Use the upstream app to disable sync after backing up both local and iCloud KeySwitch folders, then relaunch. No local or cloud files were changed."
             return
         }
         if FileManager.default.fileExists(atPath: url.path) {
             do { payload = try readPayload(Data(contentsOf: url)) }
             catch {
                 canSave = false
-                saveError = "Не удалось прочитать learned.json: \(error.localizedDescription)"
+                learnedSaveError = "Не удалось прочитать learned.json: \(error.localizedDescription)"
             }
         }
         rules = RuleBook(payload.rules)
@@ -320,22 +322,24 @@ final class UserStore {
         } catch {
             // Do not overwrite a file this version cannot read.
             canSaveCorrections = false
-            saveError = "Не удалось прочитать corrections.json: \(error.localizedDescription)"
+            correctionsSaveError = "Не удалось прочитать corrections.json: \(error.localizedDescription)"
         }
     }
 
     private func saveCorrections() {
         guard canSaveCorrections else { return }
-        let list = corrections.values.sorted { $0.date < $1.date }
-        guard let data = try? JSONEncoder().encode(list) else { return }
+        let snapshot = Array(corrections.values)
         let url = correctionsURL
-        // Called from the keyboard tap: never block typing on disk I/O.
+        // Encode and write off the event-tap thread.
         UserStore.ioQueue.async { [weak self] in
             do {
+                let list = snapshot.sorted { $0.date < $1.date }
+                let data = try JSONEncoder().encode(list)
                 try data.write(to: url, options: .atomic)
+                DispatchQueue.main.async { self?.correctionsSaveError = nil }
             } catch {
                 let message = "Не удалось сохранить corrections.json: \(error.localizedDescription)"
-                DispatchQueue.main.async { self?.saveError = message }
+                DispatchQueue.main.async { self?.correctionsSaveError = message }
             }
         }
     }
@@ -349,26 +353,25 @@ final class UserStore {
         guard canSave else { return }
         payload.rules = rules.all
         payload.taught = taughtFixes.values.sorted { ($0.modified, $0.id) < ($1.modified, $1.id) }
-        let data: Data
-        do {
-            let known = try JSONSerialization.jsonObject(with: JSONEncoder().encode(payload)) as! [String: Any]
-            var object = originalPayload
-            object.merge(known) { _, current in current }
-            object["localFormat"] = "referenceDate-v1"
-            data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
-        } catch {
-            saveError = "Не удалось подготовить learned.json"
-            return
-        }
+        let payloadSnapshot = payload
+        let originalSnapshot = originalPayload
         let url = self.url
-        // Called from the keyboard tap: never block typing on disk I/O.
+        // Encode and write off the event-tap thread.
         UserStore.ioQueue.async { [weak self] in
             do {
+                let encoded = try JSONEncoder().encode(payloadSnapshot)
+                guard let known = try JSONSerialization.jsonObject(with: encoded) as? [String: Any] else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                var object = originalSnapshot
+                object.merge(known) { _, current in current }
+                object["localFormat"] = "referenceDate-v1"
+                let data = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
                 try data.write(to: url, options: .atomic)
-                DispatchQueue.main.async { self?.saveError = nil }
+                DispatchQueue.main.async { self?.learnedSaveError = nil }
             } catch {
                 let message = "Не удалось сохранить learned.json: \(error.localizedDescription)"
-                DispatchQueue.main.async { self?.saveError = message }
+                DispatchQueue.main.async { self?.learnedSaveError = message }
             }
         }
     }
@@ -388,7 +391,7 @@ final class UserStore {
             payload.rulesSeededFrom032 = true
             save()
         } catch {
-            saveError = "Не удалось прочитать DefaultRules.json: \(error.localizedDescription)"
+            learnedSaveError = "Не удалось прочитать DefaultRules.json: \(error.localizedDescription)"
         }
     }
 

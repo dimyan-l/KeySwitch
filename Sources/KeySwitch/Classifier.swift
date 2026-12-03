@@ -15,6 +15,7 @@ enum Thresholds {
     static let ngramMargin: Float = 0.6     // neither reading is in a dictionary: avg log-prob gap per char
     static let ngramFloor: Float = -3.3     // the other reading must look at least this "word-like"
     static let minNgramLength = 3
+    static let shortRareScore: Float = 4.3  // a 2–3 letter "word" below this is an abbreviation or junk ("gn", "bt", "lp")
     static let customScore: Float = 6.0     // words from custom_*.txt
     static let learnedScore: Float = 7.5    // words learned from your corrections
 }
@@ -89,8 +90,8 @@ final class LanguageModel {
     }
 
     func trainNgrams() {
-        var tri = [String: Float](minimumCapacity: 300_000)
-        var ctx = [String: Float](minimumCapacity: 40_000)
+        var tri = [String: Float](minimumCapacity: 24_000)
+        var ctx = [String: Float](minimumCapacity: 2_000)
         for (w, s) in words {
             let t = Array("^^" + w + "$")
             for i in 2..<t.count {
@@ -217,12 +218,35 @@ final class Classifier {
         let sc = curOK ? cur.score(wc) : nil
         let so = oth.score(wo)
 
+        let rawCur = Array(current)
+        let rawAlt = Array(alternative)
+        // "ютуб" → ".ne,", "жим" → ";bv": a letter that becomes leading punctuation makes no word.
+        // Quotes ("э" → "'") are left alone: they open a quotation.
+        if let t = rawCur.first, let a = rawAlt.first, t.isLetter, Self.letterKeyPunctuation.contains(a) {
+            return Decision(convert: false, reason: "lead-junk")
+        }
+        // ",then" = "берут", ";bv" = "жим": no word starts with a key that is a letter in the other
+        // layout. Taken when the typed core is rare, or the context or frequency agrees.
+        if let t = rawCur.first, let a = rawAlt.first, Self.letterKeyPunctuation.contains(t), a.isLetter,
+           wo.count >= 3, wo == normalizeWord(alternative) {
+            let wordLike = so != nil || oth.ngramScore(wo) > -1.6
+            let curRare = sc.map { $0 < Thresholds.rareScore + 0.5 } ?? true
+            if wordLike, curRare || contextLang == oth.lang || (so ?? 0) >= (sc ?? 0) {
+                return Decision(convert: true, reason: "lead-letter")
+            }
+        }
+
         switch (sc, so) {
         case (.some, .none):
             return Decision(convert: false, reason: "cur-dict")
         case (.none, .some):
             if wo.count == 1 {
                 return Decision(convert: false, reason: "single-letter")
+            }
+            // "пт" → "gn", "зп" → "lp"-like junk: a short Russian abbreviation is no dictionary word,
+            // and the other reading is a rare token. Cautious mode keeps it and offers the fix.
+            if let o = so, wo.count <= 3, o < Thresholds.shortRareScore {
+                return Decision(convert: true, reason: "rare-short", confident: false)
             }
             return Decision(convert: true, reason: "other-dict")
         case let (.some(c), .some(o)):
@@ -263,16 +287,40 @@ final class Classifier {
         }
     }
 
+    /// Keys that are punctuation in one layout and a letter in the other (",." = "бю", ";" = "ж").
+    static let letterKeyPunctuation: Set<Character> = [",", ".", ";", ":", "<", ">", "[", "]", "{", "}", "`", "~"]
+
     /// A punctuation key can be a letter in the other layout ('.' -> 'ю', '"' -> 'Э').
     /// At a word boundary, keep leading/trailing punctuation runs when the inner
     /// reading is a clear correction and the full alternative is not a known word.
     func plan(current: String, alternative: String, currentLang: Lang, contextLang: Lang? = nil) -> CorrectionPlan {
-        let full = decide(current: current, alternative: alternative, currentLang: currentLang, contextLang: contextLang)
         let currentChars = Array(current)
         let alternativeChars = Array(alternative)
         guard currentChars.count == alternativeChars.count else {
-            return CorrectionPlan(currentWord: current, alternativeWord: alternative, suffix: "", decision: full)
+            return CorrectionPlan(currentWord: current, alternativeWord: alternative, suffix: "",
+                                  decision: decide(current: current, alternative: alternative,
+                                                   currentLang: currentLang, contextLang: contextLang))
         }
+        let paired = Array(zip(currentChars, alternativeChars))
+        let prefixCount = paired.prefix(while: Self.isLiteralPunctuation).count
+        let suffixCount = paired.dropFirst(prefixCount).reversed().prefix(while: Self.isLiteralPunctuation).count
+        let body = prefixCount..<(currentChars.count - suffixCount)
+        let inner = planWord(current: String(currentChars[body]), alternative: String(alternativeChars[body]),
+                             currentLang: currentLang, contextLang: contextLang)
+        return CorrectionPlan(prefix: String(currentChars.prefix(prefixCount)) + inner.prefix,
+                              currentWord: inner.currentWord, alternativeWord: inner.alternativeWord,
+                              suffix: inner.suffix + String(currentChars.suffix(suffixCount)), decision: inner.decision)
+    }
+
+    private static func isLiteralPunctuation(_ pair: (Character, Character)) -> Bool {
+        let (typed, alternate) = pair
+        return (typed.isPunctuation || typed.isSymbol) && !alternate.isLetter && typed == alternate
+    }
+
+    private func planWord(current: String, alternative: String, currentLang: Lang, contextLang: Lang?) -> CorrectionPlan {
+        let full = decide(current: current, alternative: alternative, currentLang: currentLang, contextLang: contextLang)
+        let currentChars = Array(current)
+        let alternativeChars = Array(alternative)
         let fullAlt = models[currentLang.other]?.core(normalizeWord(alternative)) ?? ""
         let fullAltKnown = models[currentLang.other]?.score(fullAlt) != nil
 
@@ -339,6 +387,22 @@ final class Classifier {
         let ngo = oth.ngramScore(wo)
         let ngc: Float = curOK ? cur.ngramScore(wc) : -9
         return ngo > -2.5 && ngo - ngc >= 0.4
+    }
+
+    /// Whether a word before a confidently converted one goes along with it.
+    /// Cautious mode takes only words the classifier converts on its own, plus a lone
+    /// letter that is no word where it was typed but a common one in the other layout
+    /// ("z" → "я", "d" → "в"): on its own it is never converted ("single-letter").
+    func shouldPullAlong(current: String, alternative: String, currentLang: Lang, cautious: Bool) -> Bool {
+        guard cautious else { return shouldRetroFix(current: current, alternative: alternative, currentLang: currentLang) }
+        let own = decide(current: current, alternative: alternative, currentLang: currentLang)
+        // A short abbreviation ("пт", "зп") is kept on its own: it is not pulled along either.
+        if own.convert { return own.reason != "rare-short" }
+        guard let cur = models[currentLang], let oth = models[currentLang.other] else { return false }
+        let wc = cur.core(normalizeWord(current))
+        let wo = oth.core(normalizeWord(alternative))
+        guard wo.count == 1, oth.isWord(wo), let so = oth.score(wo), so >= 5.0 else { return false }
+        return !cur.isWord(wc) || cur.score(wc) == nil
     }
 
     /// A previous word ("z" before "ghbdtn", or an ambiguous/non-dict word) is converted

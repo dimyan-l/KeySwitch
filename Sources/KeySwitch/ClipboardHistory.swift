@@ -8,6 +8,7 @@ final class ClipboardHistory {
     private let pasteboard: NSPasteboard
     private let foregroundBundleIdentifier: () -> String?
     private let recordingEnabled: () -> Bool
+    private let clipboardSize: () -> Int
     private let workspaceNotifications: NotificationCenter
     private var lastChange: Int
     private var suspendedUntil = Date.distantPast
@@ -26,11 +27,13 @@ final class ClipboardHistory {
 
     init(store: UserStore, pasteboard: NSPasteboard = .general,
          recordingEnabled: @escaping () -> Bool = { Settings.shared.clipboardEnabled },
+         clipboardSize: @escaping () -> Int = { Settings.shared.clipboardSize },
          foregroundBundleIdentifier: @escaping () -> String? = {
              NSWorkspace.shared.frontmostApplication?.bundleIdentifier
          }, workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter) {
         self.store = store
         self.recordingEnabled = recordingEnabled
+        self.clipboardSize = clipboardSize
         self.pasteboard = pasteboard
         self.foregroundBundleIdentifier = foregroundBundleIdentifier
         self.workspaceNotifications = workspaceNotifications
@@ -49,12 +52,15 @@ final class ClipboardHistory {
         // A poll cannot attribute a pending copy after focus has changed. Discard it
         // at the workspace boundary, even if the new foreground app is not sensitive.
         activationObserver = workspaceNotifications.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: nil
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
             self.lastChange = self.pasteboard.changeCount
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
+        timer.tolerance = 0.2
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     /// Our own copy/paste tricks (selection fixes) should not pollute the history.
@@ -85,7 +91,7 @@ final class ClipboardHistory {
     private func add(_ s: String) {
         items.removeAll { $0 == s }
         items.insert(s, at: 0)
-        let limit = Settings.shared.clipboardSize
+        let limit = max(1, clipboardSize())
         if items.count > limit { items.removeLast(items.count - limit) }
     }
 

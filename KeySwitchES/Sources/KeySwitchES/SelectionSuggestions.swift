@@ -83,7 +83,16 @@ final class SelectedWord {
               let count = countValue as? NSNumber else { return .unsupported }
         var caret = CFRange()
         guard AXValueGetValue(rangeValue as! AXValue, .cfRange, &caret) else { return .unsupported }
-        guard caret.length == 0, caret.location >= 0, caret.location <= count.intValue else { return .noWord }
+        if caret.length > 0 {
+            guard caret.length <= 32, caret.location >= 0, caret.location + caret.length <= count.intValue,
+                  let selectedText = string(in: caret, from: element),
+                  selectedText.utf16.count == caret.length,
+                  !selectedText.contains(where: \.isWhitespace),
+                  selectedText.contains(where: \.isLetter) else { return .noWord }
+            return .word(SelectedWord(focus: focus, text: selectedText, range: caret,
+                                      bounds: bounds(of: caret, in: element), caretLocation: nil))
+        }
+        guard caret.location >= 0, caret.location <= count.intValue else { return .noWord }
         let start = max(0, caret.location - 32)
         let length = caret.location - start + min(32, count.intValue - caret.location)
         guard length > 0 else { return .noWord }
@@ -205,12 +214,20 @@ enum CaretWordRange {
         while end < chars.count && isPart(chars[end]) { end += 1 }
         if !extra.isEmpty {
             let run = chars[start..<end]
-            let wrongLayoutCandidate = run.contains(where: \.isLetter)
-                && run.allSatisfy { !$0.isLetter || $0.isASCII }
-            if !wrongLayoutCandidate {
+            let hasASCIILetter = run.contains { $0.isASCII && $0.isLetter }
+            if !hasASCIILetter {
                 return find(in: text, caretUTF16: caretUTF16, leadingTruncated: leadingTruncated,
                             trailingTruncated: trailingTruncated)
             }
+            while end > start, extra.contains(chars[end - 1]),
+                  end - 2 >= start, chars[end - 2].isLetter, !chars[end - 2].isASCII {
+                end -= 1
+            }
+            while start < end, extra.contains(chars[start]),
+                  start + 1 < end, chars[start + 1].isLetter, !chars[start + 1].isASCII {
+                start += 1
+            }
+            if caret < start || caret > end || start == end { return nil }
         }
         if (start == 0 && leadingTruncated) || (end == chars.count && trailingTruncated) { return nil }
         let word = String(chars[start..<end])

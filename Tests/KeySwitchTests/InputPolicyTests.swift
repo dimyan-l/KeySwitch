@@ -42,7 +42,10 @@ final class InputPolicyTests: XCTestCase {
         // Known word with trailing sentence punctuation and inflected Cyrillic words with 'ю' ('.')
         for (typed, expected) in [
             ("rjvgm.nth.", "компьютер."),
+            ("rjvgm.nth!", "компьютер!"),
             ("k.lb,", "люди,"),
+            ("k.lb!", "люди!"),
+            ("cktle.obq!", "следующий!"),
             ("gjlrk.xbkb", "подключили"),
             ("gjlrk.xf.cm", "подключаюсь"),
             ("rjvgm.nthf", "компьютера"),
@@ -52,6 +55,9 @@ final class InputPolicyTests: XCTestCase {
             XCTAssertFalse(InputPolicy.blocksAutomaticCorrection(typed, plan: plan), typed)
             XCTAssertEqual(plan.prefix + plan.alternativeWord + plan.suffix, expected, typed)
         }
+        let crookedBang = classifier.plan(current: "ghbdnt!", alternative: "привте!", currentLang: .en)
+        let fixedBang = AutomaticCorrection.layoutWithSpelling(crookedBang, currentLang: .en, classifier: classifier, rules: RuleBook())
+        XCTAssertEqual(fixedBang.map { $0.prefix + $0.alternativeWord + $0.suffix }, "привет!")
     }
 
     func testKnownDomainSuffixOutranksDictionaryEvidenceForTheOtherLayout() {

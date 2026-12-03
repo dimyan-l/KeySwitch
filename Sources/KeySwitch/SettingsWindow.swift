@@ -16,12 +16,14 @@ final class PreferencesModel: ObservableObject {
     let store: UserStore
     var onChange: () -> Void = {}
     var reload: () -> Void = {}
+    var recheckPermissions: () -> Void = {}
     @Published var revision = 0
     @Published var message = ""
     @Published var history: [CorrectionEntry] = []
     @Published var undoAvailable = false
     @Published var page = 0
     private var undoAction: (() -> Void)?
+    private var undoReloadsDictionaries = false
 
     init(store: UserStore) { self.store = store }
     func refresh() { revision += 1 }
@@ -36,13 +38,21 @@ final class PreferencesModel: ObservableObject {
             self.onChange(); self.refresh()
         })
     }
-    func finishEdit(undo: @escaping () -> Void) {
-        undoAction = undo; undoAvailable = true
-        reload(); refresh()
+    func finishEdit(reloadDictionaries: Bool = false, undo: @escaping () -> Void) {
+        undoAction = undo
+        undoReloadsDictionaries = reloadDictionaries
+        undoAvailable = true
+        if reloadDictionaries { reload() }
+        refresh()
     }
     func undo() {
-        undoAction?(); undoAction = nil; undoAvailable = false
-        reload(); refresh()
+        let shouldReload = undoReloadsDictionaries
+        undoAction?()
+        undoAction = nil
+        undoReloadsDictionaries = false
+        undoAvailable = false
+        if shouldReload { reload() }
+        refresh()
     }
     func add(_ input: String, lang: Lang, exception: Bool, kind: FixKind?) -> Bool {
         let word = normalizeWord(input.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -52,16 +62,19 @@ final class PreferencesModel: ObservableObject {
         if exception {
             let id = UserRule.key(word, lang, kind)
             let old = store.rules.byKey[id]
+            let oldFix = store.taughtFix(word, lang: lang)
+            store.removeTaughtFix(word, lang: lang)
             store.addRule(word, lang: lang, kind: kind)
             finishEdit { [weak self] in
                 guard let self else { return }
                 if let old, !old.deleted { self.store.addRule(old.word, lang: old.lang, kind: old.kind, result: old.result, source: old.source) }
                 else { self.store.removeRule(id) }
+                if let oldFix { self.store.addTaughtFix(oldFix) }
             }
         } else {
             guard !(store.learned[lang] ?? []).contains(word) else { message = ui("Слово уже есть в списке.", "La palabra ya está en la lista."); return false }
             store.learn(word, lang: lang)
-            finishEdit { [weak self] in self?.store.forget(word, lang: lang) }
+            finishEdit(reloadDictionaries: true) { [weak self] in self?.store.forget(word, lang: lang) }
         }
         message = ""; return true
     }
@@ -72,17 +85,11 @@ final class PreferencesModel: ObservableObject {
     }
     func remove(_ word: String, lang: Lang) {
         store.forget(word, lang: lang)
-        finishEdit { [weak self] in self?.store.learn(word, lang: lang) }
+        finishEdit(reloadDictionaries: true) { [weak self] in self?.store.learn(word, lang: lang) }
     }
-    func addApplication() {
-        let picker = NSOpenPanel()
-        picker.allowedContentTypes = [.applicationBundle]
-        picker.directoryURL = URL(fileURLWithPath: "/Applications")
-        picker.canChooseDirectories = false
-        picker.allowsMultipleSelection = false
-        guard picker.runModal() == .OK, let url = picker.url, let id = Bundle(url: url)?.bundleIdentifier else { return }
-        if !Settings.shared.excluded.contains(id) { Settings.shared.excluded.append(id) }
-        onChange(); refresh()
+    func remove(_ fix: TaughtFix) {
+        store.removeTaughtFix(fix.word, lang: fix.lang)
+        finishEdit { [weak self] in self?.store.addTaughtFix(fix) }
     }
 }
 
@@ -178,7 +185,7 @@ private struct PreferencesView: View {
                 if page == 0 { corrections }
                 else if page == 1 { dictionaries }
                 else if page == 2 {
-                    if let applicationProfiles { applicationProfiles(model) } else { applications }
+                    if let applicationProfiles { applicationProfiles(model) }
                 } else if page == 3 { shortcuts }
                 else { help }
                 if !model.message.isEmpty { Text(model.message).font(.callout).foregroundStyle(.secondary).textSelection(.enabled) }
@@ -231,7 +238,10 @@ private struct PreferencesView: View {
                 clayCard(ui("Доступ macOS", "Permisos de macOS"), symbol: "lock.shield", colors: palette.panel) {
                     permission(ui("Универсальный доступ", "Accesibilidad"), granted: AXIsProcessTrusted(), anchor: "Privacy_Accessibility")
                     permission(ui("Мониторинг ввода", "Monitorización de entrada"), granted: CGPreflightListenEventAccess(), anchor: "Privacy_ListenEvent")
-                    Button(ui("Проверить разрешения", "Comprobar permisos")) { model.refresh() }
+                    Button(ui("Проверить разрешения", "Comprobar permisos")) {
+                        model.recheckPermissions()
+                        model.refresh()
+                    }
                 }
                 Toggle(ui("Запускать при входе в систему", "Abrir al iniciar sesión"), isOn: Binding(get: {
                     _ = model.revision
@@ -278,6 +288,7 @@ private struct PreferencesView: View {
             Picker("", selection: $list) {
                 Text(ui("Исключения", "Excepciones")).tag(0)
                 Text(ui("Мои слова", "Mis palabras")).tag(1)
+                Text(ui("Запомненные", "Aprendidas")).tag(3)
                 Text(ui("Последние замены", "Cambios recientes")).tag(2)
             }.pickerStyle(.segmented).labelsHidden()
             TextField(ui("Найти слово", "Buscar palabra"), text: $query).textFieldStyle(.roundedBorder)
@@ -292,6 +303,9 @@ private struct PreferencesView: View {
                         Text(ui("Всё", "Todo")).tag(0); Text(ui("Раскладку", "Teclado")).tag(1); Text(ui("Опечатки", "Erratas")).tag(2)
                     }
                 }
+            } else if list == 3 {
+                Picker("", selection: $language) { ForEach(Lang.allCases, id: \.self) { Text($0.label).tag($0) } }
+                    .pickerStyle(.segmented).frame(width: 140).labelsHidden()
             }
             List {
                 if list == 0 {
@@ -311,6 +325,25 @@ private struct PreferencesView: View {
                     let words = (model.store.learned[language] ?? []).filter(matches).sorted()
                     if words.isEmpty { emptyList }
                     ForEach(words, id: \.self) { word in HStack { Text(word); Spacer(); removeButton { model.remove(word, lang: language) } } }
+                } else if list == 3 {
+                    let fixes = model.store.taughtFixes.values
+                        .filter { $0.lang == language && matches($0.word + " " + $0.result) }
+                        .sorted { $0.modified > $1.modified }
+                    if fixes.isEmpty { emptyList }
+                    ForEach(fixes, id: \.id) { fix in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(fix.word).foregroundStyle(.secondary)
+                                    Image(systemName: "arrow.right").foregroundStyle(.tertiary)
+                                    Text(fix.result).fontWeight(.medium)
+                                }
+                                Text("\(fix.lang.label) → \(fix.resultLang.label)")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            Spacer(); removeButton { model.remove(fix) }
+                        }.padding(.vertical, 4)
+                    }
                 } else {
                     let history = model.history.filter { matches($0.original + $0.replacement) }
                     if history.isEmpty { emptyList }
@@ -333,26 +366,6 @@ private struct PreferencesView: View {
     private func addWord() { if model.add(word, lang: language, exception: list == 0, kind: scope == 1 ? .layout : scope == 2 ? .spell : nil) { word = "" } }
     private func removeButton(_ action: @escaping () -> Void) -> some View {
         Button(action: action) { Image(systemName: "minus.circle").foregroundStyle(.secondary) }.buttonStyle(.borderless).help(ui("Удалить из списка", "Eliminar de la lista"))
-    }
-    private var applications: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(ui("В этих приложениях KeySwitch пропускает ввод без исправлений.", "KeySwitch no corrige el texto en estas aplicaciones.")).foregroundStyle(.secondary)
-            TextField(ui("Найти приложение", "Buscar aplicación"), text: $query).textFieldStyle(.roundedBorder)
-            List {
-                ForEach(Settings.shared.excluded.filter(matches).sorted(), id: \.self) { id in
-                    HStack(spacing: 10) {
-                        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: url.path)).resizable().frame(width: 28, height: 28)
-                            VStack(alignment: .leading) { Text(FileManager.default.displayName(atPath: url.path)); Text(id).font(.caption).foregroundStyle(.secondary) }
-                        } else { Text(id).font(.callout) }
-                        Spacer()
-                        removeButton { Settings.shared.excluded.removeAll { $0 == id }; model.onChange(); model.refresh() }
-                    }.padding(.vertical, 4)
-                }
-            }.listStyle(.inset).cornerRadius(8)
-            Button(ui("Добавить приложение…", "Añadir aplicación…")) { model.addApplication() }
-            Text(ui("Приложения JetBrains также исключены автоматически.", "Las aplicaciones de JetBrains también están excluidas automáticamente.")).font(.caption).foregroundStyle(.secondary)
-        }
     }
     private var shortcuts: some View {
         VStack(alignment: .leading, spacing: 18) {
