@@ -176,6 +176,43 @@ final class SelectedWord {
             && current.location == range.location && current.length == range.length
     }
 
+    /// Computes arrow/backspace counts to replace the word via synthetic keystrokes when an editor
+    /// (such as Chromium/Electron) exposes text read-only and rejects `kAXSelectedTextRangeAttribute` writes.
+    func keyboardReplacementActions(with replacement: String) -> [Typer.Action]? {
+        guard let caretLocation, !SecureInput.isEnabled,
+              focus.canReadText, focus.isCurrent() else { return nil }
+        let element = focus.element
+        AXUIElementSetMessagingTimeout(element, 0.04)
+        var currentValue: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &currentValue) == .success,
+              let currentValue, CFGetTypeID(currentValue) == AXValueGetTypeID() else { return nil }
+        var current = CFRange()
+        guard AXValueGetValue(currentValue as! AXValue, .cfRange, &current),
+              current.location == caretLocation, current.length == 0,
+              Self.string(in: range, from: element) == text else { return nil }
+        let wordEnd = range.location + range.length
+        if caretLocation >= range.location && caretLocation <= wordEnd {
+            let prefixUTF16 = caretLocation - range.location
+            var utf16Seen = 0
+            var charPrefix = 0
+            for ch in text {
+                if utf16Seen == prefixUTF16 { break }
+                utf16Seen += String(ch).utf16.count
+                charPrefix += 1
+                if utf16Seen > prefixUTF16 { return nil }
+            }
+            let moveRight = text.count - charPrefix
+            var actions: [Typer.Action] = Array(repeating: .key(124, []), count: max(0, moveRight))
+            actions.append(.backspace(text.count))
+            actions.append(.text(replacement))
+            return actions
+        } else if caretLocation == wordEnd + 1,
+                  Self.string(in: CFRange(location: wordEnd, length: 1), from: element) == " " {
+            return [.key(123, []), .backspace(text.count), .text(replacement), .key(124, [])]
+        }
+        return nil
+    }
+
     /// Direct AX replacement works in native editors. The caller can fall back to
     /// the existing paste path for editors that expose selection read-only.
     func replaceDirectly(with replacement: String) -> Bool {
@@ -203,12 +240,19 @@ enum CaretWordRange {
         }
         var start = caret
         var end = caret
+        var trailedSingleSpace = false
         if caret > 0, isPart(chars[caret - 1]) {
             start = caret - 1
             end = caret
         } else if caret < chars.count, isPart(chars[caret]) {
             start = caret
             end = caret + 1
+        } else if caret >= 2, chars[caret - 1] == " ", isPart(chars[caret - 2]),
+                  (caret == chars.count && !trailingTruncated) || (caret < chars.count && chars[caret].isNewline) {
+            // Caret at the very end of the field/line right after a single trailing space ("привет ns |").
+            start = caret - 2
+            end = caret - 1
+            trailedSingleSpace = true
         } else { return nil }
         while start > 0 && isPart(chars[start - 1]) { start -= 1 }
         while end < chars.count && isPart(chars[end]) { end += 1 }
@@ -227,7 +271,8 @@ enum CaretWordRange {
                   start + 1 < end, chars[start + 1].isLetter, !chars[start + 1].isASCII {
                 start += 1
             }
-            if caret < start || caret > end || start == end { return nil }
+            let maxCaret = trailedSingleSpace ? end + 1 : end
+            if caret < start || caret > maxCaret || start == end { return nil }
         }
         if (start == 0 && leadingTruncated) || (end == chars.count && trailingTruncated) { return nil }
         let word = String(chars[start..<end])
@@ -287,6 +332,16 @@ enum SelectionCandidates {
 
     static func matchCase(_ candidate: String, to word: String) -> String {
         if word == word.uppercased() { return candidate.uppercased() }
+        let isNonASCIIWord = word.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        if isNonASCIIWord {
+            let chars = Array(word)
+            if chars.count >= 3,
+               (chars[0].isUppercase && chars[1].isUppercase || (chars.count >= 4 && chars[0].isLowercase && chars[1].isUppercase)),
+               chars.dropFirst(2).contains(where: \.isLowercase),
+               chars.dropFirst(2).allSatisfy({ !$0.isLetter || $0.isLowercase }) {
+                return candidate.prefix(1).uppercased() + candidate.dropFirst()
+            }
+        }
         if word.first.map({ String($0) == String($0).uppercased() }) == true {
             return candidate.prefix(1).uppercased() + candidate.dropFirst()
         }

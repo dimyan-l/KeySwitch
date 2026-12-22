@@ -8,6 +8,7 @@ enum SpellCorrector {
     static let minScore: Float = 3.5
     static let soloScore: Float = 4.3
     static let margin: Float = 1.0
+    static let commonWordScore: Float = 6.0
     /// Likely edits (neighbouring key, swapped letters, doubled letter) get this bonus when ranking.
     static let likelyEditBonus: Float = 0.6
 
@@ -15,11 +16,30 @@ enum SpellCorrector {
     enum Casing {
         case lower, title
 
-        init?(_ s: String) {
+        init?(_ s: String, lang: Lang? = nil) {
             if s == s.lowercased() { self = .lower; return }
-            guard let first = s.first, first.isUppercase,
-                  String(s.dropFirst()) == String(s.dropFirst()).lowercased() else { return nil }
-            self = .title
+            let chars = Array(s)
+            if SpellCorrector.startsWithAcronym(s) { return nil }
+            if let first = chars.first, first.isUppercase,
+               String(chars.dropFirst()) == String(chars.dropFirst()).lowercased() {
+                self = .title
+                return
+            }
+            // Accidental double capital ("ПРевет" → "Привет").
+            if chars.count >= 3, chars[0].isUppercase, chars[1].isUppercase,
+               chars.dropFirst(2).contains(where: \.isLowercase),
+               chars.dropFirst(2).allSatisfy({ !$0.isLetter || $0.isLowercase }) {
+                self = .title
+                return
+            }
+            // Delayed Shift on the 2nd letter in Russian ("пРевет" → "Привет").
+            if lang?.rawValue == "ru", chars.count >= 4, chars[0].isLowercase, chars[1].isUppercase,
+               chars.dropFirst(2).contains(where: \.isLowercase),
+               chars.dropFirst(2).allSatisfy({ !$0.isLetter || $0.isLowercase }) {
+                self = .title
+                return
+            }
+            return nil
         }
 
         func apply(_ s: String) -> String {
@@ -30,10 +50,13 @@ enum SpellCorrector {
         }
     }
 
+    /// "ИИшка", "ИИшный": an acronym with a Russian ending, not an accidental double capital.
+    static func startsWithAcronym(_ s: String) -> Bool { s.hasPrefix("ИИ") }
+
     static func correction(for typed: String, alternative: String,
                            model: LanguageModel, other: LanguageModel?) -> String? {
         // ALL CAPS and MiXeD case are usually acronyms or names: leave them alone.
-        guard let casing = Casing(typed) else { return nil }
+        guard let casing = Casing(typed, lang: model.lang) else { return nil }
         let word = normalizeWord(typed)
         guard (3...maxLength).contains(word.count), word.allSatisfy({ model.letters.contains($0) }) else { return nil }
         if let other {
@@ -48,12 +71,18 @@ enum SpellCorrector {
         guard model.score(word) == nil else { return nil }
         // Three-letter words: only swapped letters ("teh" → "the"), and only for very common words.
         let shortWord = word.count < minLength
+        // Short capitalized tokens ("Леши", "Саши") are often inflected names: only fix likely slips.
+        let requireLikelyForShortName = typed.first?.isUppercase == true && word.count <= 5
 
         var best: (word: String, score: Float, raw: Float)?
         var runnerUp: Float?
         for (candidate, hit) in matchingCandidates(word, model: model, minScore: minScore,
-                                                  swapsOnly: shortWord, keepFirstLetter: true) {
-            let score = hit.raw + (hit.likely ? likelyEditBonus : 0)
+                                                  swapsOnly: shortWord, automatic: true) {
+            // ...or a missing letter of a very common word ("Хоршо" → "Хорошо", not "Хорош").
+            let missingLetterOfCommonWord = candidate.count > word.count && hit.raw >= commonWordScore
+            if requireLikelyForShortName && !hit.likely && !missingLetterOfCommonWord { continue }
+            let penalty: Float = (word.count <= 5 && hit.unlikelyDeletion) ? -0.6 : 0
+            let score = hit.raw + (hit.likely ? likelyEditBonus : 0) + penalty
             if let current = best {
                 if score > current.score {
                     runnerUp = current.score
@@ -81,7 +110,7 @@ enum SpellCorrector {
         let word = normalizeWord(typed)
         guard (minLength...maxLength).contains(word.count), model.isWord(word),
               (model.score(word) ?? 0) < 3.0 else { return [] }
-        let hits = matchingCandidates(word, model: model, minScore: 3.0, swapsOnly: false, keepFirstLetter: false)
+        let hits = matchingCandidates(word, model: model, minScore: 3.0, swapsOnly: false, automatic: false)
         let scored: [(String, Float)] = hits.map { candidate, hit in
             (candidate, hit.raw + (hit.likely ? likelyEditBonus : 0))
         }
@@ -130,20 +159,25 @@ enum SpellCorrector {
 
     /// Dictionary hits one edit away, flagged when the edit is a typical slip of the finger.
     /// Checking `model.score` inline avoids allocating ~1,000 non-word strings in a hash table.
-    /// `keepFirstLetter`: automatic fixes never add or drop the first letter. A leading letter is
+    /// `automatic`: automatic fixes never add or drop the first letter. A leading letter is
     /// usually a prefix or preposition of a real word ("сверить" is not "верить"), not a slip.
+    /// They also never produce a word known only from learning.
     private static func matchingCandidates(_ word: String, model: LanguageModel, minScore: Float,
-                                           swapsOnly: Bool, keepFirstLetter: Bool) -> [String: (raw: Float, likely: Bool)] {
+                                           swapsOnly: Bool, automatic: Bool) -> [String: (raw: Float, likely: Bool, unlikelyDeletion: Bool)] {
+        let keepFirstLetter = automatic
         let chars = Array(word)
         let alphabet = Array(model.letters)
-        var result: [String: (raw: Float, likely: Bool)] = [:]
-        func add(_ s: [Character], likely: Bool) {
+        var result: [String: (raw: Float, likely: Bool, unlikelyDeletion: Bool)] = [:]
+        func add(_ s: [Character], likely: Bool, isDeletion: Bool = false) {
             let key = String(s)
-            guard key != word, let raw = model.score(key), raw >= minScore else { return }
+            guard key != word, let raw = automatic ? model.spellingScore(key) : model.score(key), raw >= minScore else { return }
+            let unlikelyDel = isDeletion && !likely
             if let existing = result[key] {
-                if likely && !existing.likely { result[key] = (raw, true) }
+                if (likely && !existing.likely) || (!unlikelyDel && existing.unlikelyDeletion) {
+                    result[key] = (raw, likely || existing.likely, unlikelyDel && existing.unlikelyDeletion)
+                }
             } else {
-                result[key] = (raw, likely)
+                result[key] = (raw, likely, unlikelyDel)
             }
         }
         var buf = chars
@@ -163,7 +197,7 @@ enum SpellCorrector {
                     let likely = (i > 0 && chars[i - 1] == chars[i]) || (i + 1 < chars.count && chars[i + 1] == chars[i])
                         || (i > 0 && areNeighbours(chars[i - 1], chars[i]))
                         || (i + 1 < chars.count && areNeighbours(chars[i + 1], chars[i]))
-                    add(deletion, likely: likely)
+                    add(deletion, likely: likely, isDeletion: true)
                 }
                 let orig = buf[i]
                 for letter in alphabet where letter != orig {

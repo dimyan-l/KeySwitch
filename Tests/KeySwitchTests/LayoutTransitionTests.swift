@@ -712,4 +712,69 @@ final class LayoutTransitionTests: XCTestCase {
         // "a" is an English word: "a ujnjd" fixes only the second word.
         XCTAssertEqual(try typedText([0, 49, 32, 38, 45, 38, 2, 49]), "a готов ")
     }
+
+    func testCollapsedDeadKeyAndAutoCapitalizationAndDoubleCapLayoutSwitch() throws {
+        let (en, ru) = try sources()
+        var current = en
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { current }, requestSource: { _ in
+            current = ru
+            return noErr
+        })
+        var posted: [CGEvent] = []
+        let typer = Typer(queue: DispatchQueue(label: "test.deadkey-autocap"), eventSink: { posted.append($0.copy()!) })
+        var mockedScreen = ""
+        let id = UUID().uuidString
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(id)
+        let store = UserStore(directory: directory, bundledRulesURL: nil)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let suite = "keyswitch.autocap.\(id)"
+        let defaults = UserDefaults(suiteName: suite)!
+        addTeardownBlock { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        let engine = SwitchEngine(layouts: layouts, store: store, typer: typer, settings: settings,
+                                  frontmostPID: { 123 }, readTextBeforeCaret: { _, _ in mockedScreen })
+        let russian = LanguageModel(lang: .ru)
+        russian.add("энергия", score: 6.5)
+        russian.add("привет", score: 7.0)
+        engine.classifier = Classifier(models: [.en: LanguageModel(lang: .en), .ru: russian])
+
+        // 1) U.S. International collapsed dead key: "'" (no text) + "y" ("ý") + "thubz" -> "энергия" (6 chars on screen).
+        XCTAssertTrue(passes(key(39, text: ""), through: engine))
+        XCTAssertTrue(passes(key(16, text: "ý"), through: engine))
+        for (code, ch): (UInt16, String) in [(17, "t"), (4, "h"), (32, "u"), (11, "b"), (6, "z")] {
+            XCTAssertTrue(passes(key(code, text: ch), through: engine))
+        }
+        XCTAssertFalse(passes(key(49, text: " "), through: engine))
+        settle(engine)
+        let downs1 = posted.filter { $0.type == .keyDown }
+        XCTAssertEqual(downs1.filter { $0.getIntegerValueField(.keyboardEventKeycode) == 51 }.count, 6,
+                       "Collapsed dead-key 'ý' takes 1 char on screen, so 6 backspaces erase 'ýthubz'")
+        XCTAssertEqual(downs1.filter { ![51, 49].contains($0.getIntegerValueField(.keyboardEventKeycode)) }.map(text).joined(), "энергия")
+
+        // 2) macOS auto-capitalized "ghbdtn" -> "Ghbdtn" in the editor: keep uppercase -> "Привет".
+        posted.removeAll()
+        current = en
+        _ = engine.inputSourceDidChange(to: en.id)
+        mockedScreen = "Ghbdtn"
+        for code: UInt16 in [5, 4, 11, 2, 17, 45] { XCTAssertTrue(passes(key(code), through: engine)) }
+        XCTAssertFalse(passes(key(49, text: " "), through: engine))
+        settle(engine)
+        let downs2 = posted.filter { $0.type == .keyDown }
+        XCTAssertEqual(downs2.filter { ![51, 49].contains($0.getIntegerValueField(.keyboardEventKeycode)) }.map(text).joined(), "Привет")
+
+        // 3) Lingering Shift ("GHbdtn") normalizes double capital during layout switch -> "Привет".
+        posted.removeAll()
+        current = en
+        _ = engine.inputSourceDidChange(to: en.id)
+        mockedScreen = ""
+        for (idx, code) in ([5, 4, 11, 2, 17, 45] as [UInt16]).enumerated() {
+            let ev = key(code)
+            if idx < 2 { ev.flags = .maskShift }
+            XCTAssertTrue(passes(ev, through: engine))
+        }
+        XCTAssertFalse(passes(key(49, text: " "), through: engine))
+        settle(engine)
+        let downs3 = posted.filter { $0.type == .keyDown }
+        XCTAssertEqual(downs3.filter { ![51, 49].contains($0.getIntegerValueField(.keyboardEventKeycode)) }.map(text).joined(), "Привет")
+    }
 }

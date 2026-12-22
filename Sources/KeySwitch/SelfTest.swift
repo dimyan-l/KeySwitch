@@ -2,8 +2,8 @@ import Foundation
 
 /// Mirrors tools/classifier.py test cases with a fixed ЙЦУКЕН↔QWERTY map.
 enum SelfTest {
-    static let en = Array("qwertyuiop[]asdfghjkl;'zxcvbnm,.`")
-    static let ru = Array("йцукенгшщзхъфывапролджэячсмитьбюё")
+    static let en = Array("qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~")
+    static let ru = Array("йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ")
 
     static func flip(_ s: String, to: Lang) -> String {
         let (from, dst) = to == .ru ? (en, ru) : (ru, en)

@@ -84,9 +84,15 @@ enum CaretFix {
             if let fixed = classifier?.spellingInOtherLayout(current: word, alternative: flipped, currentLang: source) {
                 add(fixed)
             } else {
-                add(flipped)
+                let normalizedFlip = AutomaticCorrection.hasDoubleCapital(flipped)
+                    ? (flipped.prefix(1) + flipped.dropFirst().lowercased()) : flipped
+                add(normalizedFlip)
             }
         } else {
+            if AutomaticCorrection.hasDoubleCapital(word)
+                || (source == .ru && AutomaticCorrection.hasShiftedSecondLetter(word)) {
+                add(word.prefix(1).uppercased() + word.dropFirst().lowercased())
+            }
             if let sourceModel {
                 for candidate in SpellCorrector.suggestions(for: word, model: sourceModel, limit: 2) {
                     add(SelectionCandidates.matchCase(candidate, to: word))
@@ -98,7 +104,9 @@ enum CaretFix {
             } else if !known || classifier?.models[target]?.isWord(normalizeWord(flipped)) != false {
                 // An explicit request has the layout flip available, so a second tap flips back.
                 // A known word is never turned into punctuation ("беги" → ",tub").
-                add(flipped)
+                let normalizedFlip = AutomaticCorrection.hasDoubleCapital(flipped)
+                    ? (flipped.prefix(1) + flipped.dropFirst().lowercased()) : flipped
+                add(normalizedFlip)
             }
         }
         guard !choices.isEmpty else { return nil }

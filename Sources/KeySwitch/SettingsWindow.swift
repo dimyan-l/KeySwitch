@@ -121,14 +121,27 @@ final class PreferencesWindowController: NSWindowController {
     }
 }
 
+/// Wraps `SwiftUI.State` without invoking the `@State()` external macro, keeping pure
+/// CommandLineTools builds working when `libSwiftUIMacros.dylib` is not bundled.
+@propertyWrapper
+struct LocalState<Value>: DynamicProperty {
+    private var storage: State<Value>
+    init(wrappedValue: Value) { storage = State(initialValue: wrappedValue) }
+    var wrappedValue: Value {
+        get { storage.wrappedValue }
+        nonmutating set { storage.wrappedValue = newValue }
+    }
+    var projectedValue: Binding<Value> { storage.projectedValue }
+}
+
 private struct PreferencesView: View {
     @ObservedObject var model: PreferencesModel
     let applicationProfiles: ((PreferencesModel) -> AnyView)?
-    @State private var list = 0
-    @State private var query = ""
-    @State private var word = ""
-    @State private var language = Lang.allCases[0]
-    @State private var scope = 0
+    @LocalState private var list = 0
+    @LocalState private var query = ""
+    @LocalState private var word = ""
+    @LocalState private var language = Lang.allCases[0]
+    @LocalState private var scope = 0
     private let titles = [ui("Исправления", "Correcciones"), ui("Словари", "Diccionarios"), ui("Приложения", "Aplicaciones"), ui("Клавиши", "Atajos"), ui("Как пользоваться", "Guía rápida")]
     private let symbols = ["switch.2", "character.book.closed", "app.badge", "keyboard", "questionmark.circle"]
     private var page: Int { model.page }

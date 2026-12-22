@@ -23,6 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         verifyBackspaceUndo: CommandLine.arguments.contains("--backspace-undo") ? { text, pid in
             FocusToken.capture(expectedPID: pid)?.matchesTextBeforeCaret(text) == true
         } : nil,
+        readTextBeforeCaret: { utf16Length, pid in
+            FocusToken.capture(expectedPID: pid, timeout: 0.02)?.textBeforeCaret(utf16Length: utf16Length)
+        },
         acceptsSpelling: { SystemSpelling.accepts($0, lang: $1) }
     )
     private lazy var clipboard = ClipboardHistory(store: store)
@@ -47,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loadError: String?
     private var dictionaryLoadID: UInt64 = 0
     private var userPaused = false
+    private var tapRecovery = TapRecovery()
 
     // MARK: - Launch
 
@@ -81,6 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.updateStatusTitle()
         }
         engine.onUserInput = { [weak self] in self?.dismissSelectionSuggestions() }
+        engine.onNavigationKey = { [weak self] in self?.checkCaretAfterNavigation() }
         let launchApp = NSWorkspace.shared.frontmostApplication
         engine.frontmostBundleID = launchApp?.bundleIdentifier
         engine.typer.updateFrontmostPID(launchApp?.processIdentifier)
@@ -116,6 +121,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.engine.updateFrontmostApp(bundleID: app?.bundleIdentifier, pid: app?.processIdentifier)
             self.secureInputDidChange()
             self.inputSourceDidChange()
+            // macOS stopped the tap (timeouts, user switching): bring it back without the menu.
+            if self.tapRecovery.shouldRestart(now: ProcessInfo.processInfo.systemUptime,
+                                              running: self.engine.isRunning, userPaused: self.userPaused) {
+                self.recheckPermissionsAndStart()
+            }
         }
         timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
@@ -411,7 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         // Remember the fix, so the same word is corrected by itself next time.
                         // A mixed word ("приdtn") is a one-off repair, not a word to learn.
                         if !(wordHasCyrillic && wordHasLatin) {
-                            self.engine.teach(typed: plan.word, lang: sourceLang, result: choice, resultLang: choiceLang)
+                            self.engine.teach(typed: plan.word, lang: sourceLang, result: choice,
+                                              resultLang: choiceLang, forceUserChoice: true)
                         }
                     }
                     // No pop-up: the best variant is applied at once, another tap puts the word back.
@@ -466,8 +477,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }()
         // A minimal delay lets the target app update its insertion point after mouse-up
         // while still finishing before the user's first keystroke.
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.025) { [weak self] in
-            let token = FocusToken.capture()
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.008) { [weak self] in
+            let token = FocusToken.capture(expectedPID: activePID, timeout: 0.04)
             let atBoundary = token?.caretIsAtWordBoundary()
             let nearReplaced = recentReplacement.map { token?.hasWordNearCaret($0) == true } ?? false
             let pid = token?.pid ?? activePID
@@ -493,6 +504,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func checkCaretAfterNavigation() {
+        guard engine.isRunning, !SecureInput.isEnabled, !settings.isExcluded(engine.frontmostBundleID) else { return }
+        let revision = engine.clickRevision
+        let activePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        FocusToken.updateEnvironment(frontmostPID: activePID, secureInput: SecureInput.isEnabled)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.012) { [weak self] in
+            let atBoundary = FocusToken.capture(expectedPID: activePID, timeout: 0.04)?.caretIsAtWordBoundary()
+            guard atBoundary == true else { return }
+            DispatchQueue.main.async {
+                self?.engine.caretVerifiedAtBoundary(clickRevision: revision)
+            }
+        }
+    }
+
     private func dismissSelectionSuggestions() {
         selectionGeneration &+= 1
         selectedWord = nil
@@ -507,17 +532,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         selectionGeneration &+= 1
         guard choice != selected.text else { NSSound.beep(); return false }
         engine.cancelPendingTyping()
-        guard selected.selectIfCaretCurrent() else {
+        if selected.selectIfCaretCurrent() {
+            if !selected.replaceDirectly(with: choice) {
+                guard !SecureInput.isEnabled, choice.count <= 200 else {
+                    NSSound.beep()
+                    return false
+                }
+                engine.typer.updateFrontmostPID(selected.focus.pid)
+                engine.typer.run([.text(choice)], targetPID: selected.focus.pid)
+            }
+        } else if choice.count <= 200, let actions = selected.keyboardReplacementActions(with: choice) {
+            engine.typer.updateFrontmostPID(selected.focus.pid)
+            engine.typer.run(actions, targetPID: selected.focus.pid)
+        } else {
             NSSound.beep()
             return false
-        }
-        if !selected.replaceDirectly(with: choice) {
-            guard !SecureInput.isEnabled, choice.count <= 200 else {
-                NSSound.beep()
-                return false
-            }
-            engine.typer.updateFrontmostPID(selected.focus.pid)
-            engine.typer.run([.text(choice)], targetPID: selected.focus.pid)
         }
         if let target { engine.selectInputSource(target) }
         motion.acknowledgeCorrection()
@@ -664,11 +693,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             userPaused = true
             engine.stop()
         } else if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() {
+            userPaused = false
             lastError = "Проверьте разрешения для этой копии приложения: Универсальный доступ и Мониторинг ввода."
         } else if engine.start() {
             userPaused = false
             lastError = nil
         } else {
+            userPaused = false
             lastError = "Разрешения выданы, но macOS не создала перехват клавиш. Перезапустите приложение."
         }
         updateStatusTitle()

@@ -360,4 +360,46 @@ final class TaughtFixTests: XCTestCase {
         wait(for: [second], timeout: 2)
         XCTAssertEqual(typed, "ивет")
     }
+
+    func testAfterSpaceRightOptionFixesTypoAndForceUserChoiceTeachesBrandWords() throws {
+        let (en, ru) = try sources()
+        let suite = "test.taught.afterspace.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let settings = Settings(defaults: defaults)
+        settings.autoEnabled = true
+        settings.spellEnabled = false
+        let layouts = KeyboardLayouts(sources: [.en: en, .ru: ru], readSource: { ru })
+        let store = UserStore(directory: makeDirectory(), bundledRulesURL: nil)
+        var typed = ""
+        let typer = Typer(queue: DispatchQueue(label: "test.taught.afterspace"), eventSink: { event in
+            guard event.type == .keyDown else { return }
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if code == 51 || code == 49 { return }
+            var units = [UniChar](repeating: 0, count: 16)
+            var length = 0
+            event.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &length, unicodeString: &units)
+            typed += String(decoding: units.prefix(length), as: UTF16.self)
+        })
+        let engine = SwitchEngine(layouts: layouts, store: store, typer: typer, settings: settings, frontmostPID: { 123 })
+        engine.classifier = try Classifier.load(dictionaryDir: root.appendingPathComponent("Resources/Dictionaries"),
+                                                userDir: nil, learned: [:])
+        let ruCodes = try "превет".map { letter in
+            try XCTUnwrap((UInt16(0)...50).first {
+                layouts.character(Stroke(keyCode: $0, shift: false, caps: false), layout: ru.layout) == String(letter)
+            })
+        }
+        for code in ruCodes { XCTAssertTrue(passes(key(code), through: engine)) }
+        XCTAssertTrue(passes(key(49), through: engine))
+        engine.manualFix()
+        let done = expectation(description: "after-space typo fixed")
+        engine.afterTyping { done.fulfill() }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(typed, "ивет")
+        XCTAssertEqual(store.taughtFix("превет", lang: .ru)?.result, "привет")
+
+        XCTAssertTrue(engine.teach(typed: "маптше", lang: .ru, result: "vfgnit", resultLang: .en, forceUserChoice: true))
+        XCTAssertEqual(store.taughtFix("маптше", lang: .ru)?.result, "vfgnit")
+        XCTAssertFalse(engine.teach(typed: "привет", lang: .ru, result: "ghbdtn", resultLang: .en, forceUserChoice: true))
+    }
 }
