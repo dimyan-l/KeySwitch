@@ -118,4 +118,15 @@ final class CaretFixTests: XCTestCase {
         let accidental = try XCTUnwrap(CaretFix.plan(token: "трос", classifier: c, flip: flip))
         XCTAssertFalse(accidental.learnFlip, "Gibberish 'nhjc' must not be learned when flipping a rare real word")
     }
+
+    func testTrailingSpaceAtEndOfFieldAndCaseCaretFix() throws {
+        let c = try classifier()
+        XCTAssertEqual(CaretWordRange.find(in: "привет ns ", caretUTF16: 10, extra: extra)?.word, "ns")
+        XCTAssertEqual(CaretWordRange.find(in: "привет ns \n", caretUTF16: 10, extra: extra)?.word, "ns")
+        XCTAssertNil(CaretWordRange.find(in: "замеаю  потом", caretUTF16: 7, extra: extra))
+
+        XCTAssertEqual(CaretFix.plan(token: "GHbdtn", classifier: c, flip: flip)?.choices.first, "Привет")
+        XCTAssertEqual(CaretFix.plan(token: "ПРивет", classifier: c, flip: flip)?.choices.first, "Привет")
+        XCTAssertEqual(CaretFix.plan(token: "пРивет", classifier: c, flip: flip)?.choices.first, "Привет")
+    }
 }

@@ -15,7 +15,7 @@ extension ApplicationCorrectionMode {
 
 struct ApplicationProfilesView: View {
     @ObservedObject var model: PreferencesModel
-    @State private var query = ""
+    @LocalState private var query = ""
     private let settings = Settings.shared
 
     private var applications: [String] {

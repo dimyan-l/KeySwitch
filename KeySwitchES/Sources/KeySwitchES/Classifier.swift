@@ -103,6 +103,27 @@ final class LanguageModel {
 
     func score(_ w: String) -> Float? { words[w] }
 
+    /// Learned words that no bundled or personal list contains.
+    private var learnedOnly: Set<String> = []
+    /// Dictionary scores of learned words, before learning raised them.
+    private var baseScores: [String: Float] = [:]
+
+    func addLearned(_ raw: String) {
+        let w = normalizeWord(raw)
+        guard isWord(w) else { return }
+        if let base = words[w] {
+            if !learnedOnly.contains(w), baseScores[w] == nil { baseScores[w] = base }
+        } else {
+            learnedOnly.insert(w)
+        }
+        add(w, score: Thresholds.learnedScore)
+    }
+
+    /// Score of `w` as the *result* of an automatic typo fix. Words that are known only because
+    /// they were learned from corrections (names, but also typos once taught by accident) are
+    /// never typed instead of what the user wrote.
+    func spellingScore(_ w: String) -> Float? { learnedOnly.contains(w) ? nil : baseScores[w] ?? words[w] }
+
     func isWord(_ w: String) -> Bool {
         !w.isEmpty && w.allSatisfy { wordChars.contains($0) } && w.contains { letters.contains($0) }
     }
@@ -159,7 +180,7 @@ final class Classifier {
             if let userDir {
                 m.loadWordList(userDir.appendingPathComponent("my_\(lang.rawValue).txt"), score: Thresholds.customScore)
             }
-            for w in learned[lang] ?? [] { m.add(w, score: Thresholds.learnedScore) }
+            for w in learned[lang] ?? [] { m.addLearned(w) }
             m.trainNgrams()
             models[lang] = m
         }
@@ -167,7 +188,7 @@ final class Classifier {
     }
 
     func learn(_ word: String, lang: Lang) {
-        models[lang]?.add(word, score: Thresholds.learnedScore)
+        models[lang]?.addLearned(word)
     }
 
     func spellingInOtherLayout(current: String, alternative: String, currentLang: Lang) -> String? {

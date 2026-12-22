@@ -28,9 +28,14 @@ func normalizeWord(_ s: String) -> String {
 final class LanguageModel {
     let lang: Lang
     let letters: Set<Character>
+    let vowels: Set<Character>
     let wordChars: Set<Character>
     private(set) var words: [String: Float] = [:]
     private(set) var learnedWords: Set<String> = []
+    /// Learned words that no bundled or personal list contains.
+    private var learnedOnly: Set<String> = []
+    /// Dictionary scores of learned words, before learning raised them.
+    private var baseScores: [String: Float] = [:]
     private var tri: [String: Float] = [:]
     private var ctx: [String: Float] = [:]
     private let vocabSize: Float
@@ -40,9 +45,11 @@ final class LanguageModel {
         switch lang {
         case .ru:
             letters = Set("абвгдежзийклмнопрстуфхцчшщъыьэюя")
+            vowels = Set("аеёиоуыэюя")
             wordChars = letters.union(["-"])
         case .en:
             letters = Set("abcdefghijklmnopqrstuvwxyz")
+            vowels = Set("aeiouy")
             wordChars = letters.union(["-", "'"])
         }
         vocabSize = Float(wordChars.count + 1)
@@ -81,7 +88,9 @@ final class LanguageModel {
     func addLearned(_ raw: String) {
         let w = normalizeWord(raw)
         guard isWord(w) else { return }
-        learnedWords.insert(w)
+        if learnedWords.insert(w).inserted {
+            if let base = words[w] { baseScores[w] = base } else { learnedOnly.insert(w) }
+        }
         words[w] = max(words[w] ?? 0, Thresholds.learnedScore)
     }
 
@@ -117,6 +126,11 @@ final class LanguageModel {
     }
 
     func score(_ w: String) -> Float? { words[w] }
+
+    /// Score of `w` as the *result* of an automatic typo fix. Words that are known only because
+    /// they were learned from corrections (names, but also typos once taught by accident) are
+    /// never typed instead of what the user wrote: "Зубраткин" must not become "Зурбаткин".
+    func spellingScore(_ w: String) -> Float? { learnedOnly.contains(w) ? nil : baseScores[w] ?? words[w] }
 
     func isWord(_ w: String) -> Bool {
         !w.isEmpty && w.allSatisfy { wordChars.contains($0) } && w.contains { letters.contains($0) }
@@ -204,6 +218,8 @@ final class Classifier {
             return Decision(convert: false, reason: "no-letters")
         }
         guard oth.isWord(wo) else { return Decision(convert: false, reason: "other-not-alpha") }
+        // "аааааа", "ммм": a stretched letter is a sound, not a word typed in the wrong layout.
+        if wo.count >= 3, Set(wo).count == 1 { return Decision(convert: false, reason: "repeated-letter") }
 
         var freqMargin = Thresholds.freqMargin
         var ngramMargin = Thresholds.ngramMargin
@@ -220,10 +236,24 @@ final class Classifier {
 
         let rawCur = Array(current)
         let rawAlt = Array(alternative)
-        // "ютуб" → ".ne,", "жим" → ";bv": a letter that becomes leading punctuation makes no word.
-        // Quotes ("э" → "'") are left alone: they open a quotation.
+        // Short 2–5 letter ALL CAPS tokens ("ТЗ", "МСБ", "РФ", "КП", "API") are intentional abbreviations.
+        let curLetters = rawCur.filter(\.isLetter)
+        if (2...5).contains(curLetters.count),
+           curLetters.allSatisfy(\.isUppercase),
+           curLetters.contains(where: { $0.lowercased() != String($0) }) {
+            return Decision(convert: false, reason: "all-caps-abbr")
+        }
+        // "ютуб" → ".ne,", "жим" → ";bv", "тееб" → "ntt,", "веб" → "dt,", "пож" → "gj;":
+        // Russian letters must never convert into non-word English punctuation.
         if let t = rawCur.first, let a = rawAlt.first, t.isLetter, Self.letterKeyPunctuation.contains(a) {
             return Decision(convert: false, reason: "lead-junk")
+        }
+        if currentLang == .ru {
+            for (t, a) in zip(rawCur.dropFirst(), rawAlt.dropFirst()) {
+                if t.isLetter, Self.letterKeyPunctuation.contains(a) {
+                    return Decision(convert: false, reason: "punct-junk")
+                }
+            }
         }
         // ",then" = "берут", ";bv" = "жим": no word starts with a key that is a letter in the other
         // layout. Taken when the typed core is rare, or the context or frequency agrees.
@@ -251,21 +281,23 @@ final class Classifier {
             return Decision(convert: true, reason: "other-dict")
         case let (.some(c), .some(o)):
             let learnedTarget = oth.isLearned(wo) && !cur.isLearned(wc)
-            let favorsOther = o - c >= freqMargin || (learnedTarget && c < 5.0 && o > c)
             // The frequency lists carry layout junk typed by others ("nfr" = "так", "dct" = "все").
             // A rare 3+ letter token whose other reading is a very common word is not ambiguous.
             // Length is the other reading's: in ",sk" = "был" the comma is a letter key.
             // A typed token that needs punctuation to spell the other word is not an English word
-            // at all ("'nj" = "это"), so the plain 100x margin is enough there.
+            // at all ("'nj" = "это", "'ne" = "эту", "dc." = "всю"), so a 10x lead suffices there.
             let punctuationSpellsWord = curNormalized.contains { !cur.letters.contains($0) }
                 && wo.count == normalizeWord(alternative).count
+            let effectiveMargin: Float = (punctuationSpellsWord && c < 4.6 && wo.count >= 3)
+                ? min(freqMargin, 1.0) : freqMargin
+            let favorsOther = o - c >= effectiveMargin || (learnedTarget && c < 5.0 && o > c)
             let clearLearned = learnedTarget && favorsOther && wo.count >= 2 && c < 5.0
             let clear = clearLearned || (favorsOther && wo.count >= 3
                 && ((o - c >= Thresholds.clearFreqMargin && c < Thresholds.rareScore)
-                    || (punctuationSpellsWord && c < Thresholds.rareScore + 0.5)))
+                    || (punctuationSpellsWord && c < 4.6)))
             return Decision(convert: favorsOther, reason: favorsOther ? "freq" : "both-dict", confident: clear)
         case (.none, .none):
-            guard wo.count >= Thresholds.minNgramLength else {
+            guard wo.count >= Thresholds.minNgramLength, oth.vowels.contains(where: { wo.contains($0) }) else {
                 return Decision(convert: false, reason: "short")
             }
             let ngo = oth.ngramScore(wo)
@@ -285,6 +317,15 @@ final class Classifier {
             }
             return Decision(convert: false, reason: "ngram-no")
         }
+    }
+
+    /// A short Russian token whose English reading is a rare abbreviation or a guess ("тег" → "ntu",
+    /// "лда" → "klf") needs your tap even where fixes are fully automatic, unless the previous
+    /// word was typed in the wrong layout too.
+    static func needsConfirmation(_ plan: CorrectionPlan, currentLang: Lang, contextLang: Lang?) -> Bool {
+        guard currentLang == .ru, contextLang != .en, !plan.decision.confident else { return false }
+        return plan.decision.reason == "rare-short"
+            || (plan.decision.reason == "ngram" && plan.currentWord.filter(\.isLetter).count <= 3)
     }
 
     /// Keys that are punctuation in one layout and a letter in the other (",." = "бю", ";" = "ж").
@@ -401,6 +442,10 @@ final class Classifier {
         guard let cur = models[currentLang], let oth = models[currentLang.other] else { return false }
         let wc = cur.core(normalizeWord(current))
         let wo = oth.core(normalizeWord(alternative))
+        if wo.count == 2, currentLang == .en, oth.isWord(wo), let so = oth.score(wo), so >= 5.5 {
+            let sc = cur.isWord(wc) ? (cur.score(wc) ?? 0) : 0
+            if so - sc >= 1.5 { return true }
+        }
         guard wo.count == 1, oth.isWord(wo), let so = oth.score(wo), so >= 5.0 else { return false }
         return !cur.isWord(wc) || cur.score(wc) == nil
     }

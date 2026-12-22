@@ -34,6 +34,7 @@ final class SwitchEngine {
     private let readFrontmostBundleID: (() -> String?)?
     private let protectedInput: () -> Bool
     private let verifyBackspaceUndo: ((String, pid_t) -> Bool)?
+    private let readTextBeforeCaret: ((Int, pid_t) -> String?)?
     /// macOS spell checker veto: a word it accepts is never changed automatically.
     private let acceptsSpelling: ((String, Lang) -> Bool)?
     private static let maxPendingEvents = 128
@@ -45,6 +46,7 @@ final class SwitchEngine {
     var onManualFixAtCaret: (() -> Void)?
     var onTapStopped: ((String) -> Void)?
     var onUserInput: (() -> Void)?
+    var onNavigationKey: (() -> Void)?
     var frontmostBundleID: String?
 
     private(set) var correctionsToday = 0
@@ -81,8 +83,10 @@ final class SwitchEngine {
     /// The field after a click could not tell where its caret is (Electron, some web views):
     /// the first word is tracked, but only a confident whole-word layout fix is applied.
     private var clickUnverified = false
-    /// A dead key ("'" on U.S. International) arrives with no text; the next key carries both.
+    /// A dead key ("'" on U.S. International) arrives with no text; the next key carries both
+    /// or collapses both keystrokes into one accented character ("'" + "y" = "ý").
     private var pendingDeadKey: String?
+    private var deadKeyCollapsedCount = 0
     /// The word being typed was switched by hand with right ⌥: the layout it was started in.
     private var manualFlipFrom: Lang?
     /// Pending end-of-word/mid-word manual fix to teach if the word ends without Space (click, Tab, etc.).
@@ -111,6 +115,7 @@ final class SwitchEngine {
          readFrontmostBundleID: (() -> String?)? = nil,
          protectedInput: @escaping () -> Bool = { SecureInput.isEnabled },
          verifyBackspaceUndo: ((String, pid_t) -> Bool)? = nil,
+         readTextBeforeCaret: ((Int, pid_t) -> String?)? = nil,
          acceptsSpelling: ((String, Lang) -> Bool)? = nil) {
         self.layouts = layouts
         self.store = store
@@ -120,6 +125,7 @@ final class SwitchEngine {
         self.readFrontmostBundleID = readFrontmostBundleID
         self.protectedInput = protectedInput
         self.verifyBackspaceUndo = verifyBackspaceUndo
+        self.readTextBeforeCaret = readTextBeforeCaret
         self.acceptsSpelling = acceptsSpelling
     }
 
@@ -197,6 +203,8 @@ final class SwitchEngine {
         manualFlipFrom = nil
         untrackedToken = false
         clickUnverified = false
+        pendingDeadKey = nil
+        deadKeyCollapsedCount = 0
     }
 
     func cancelPendingTyping() {
@@ -229,7 +237,16 @@ final class SwitchEngine {
     private func commitPendingManualTeach() {
         guard let pending = pendingManualTeach else { return }
         pendingManualTeach = nil
-        teach(typed: pending.typed, lang: pending.lang, result: pending.result, resultLang: pending.resultLang)
+        teach(typed: pending.typed, lang: pending.lang, result: pending.result, resultLang: pending.resultLang,
+              forceUserChoice: true)
+    }
+
+    private func notifyNavigationBoundaryCheck() {
+        guard untrackedToken else { return }
+        clickRevision &+= 1
+        keysSinceClick = 0
+        backspacesSinceClick = 0
+        onNavigationKey?()
     }
 
     private func ruleKey(for token: String, lang: Lang) -> String {
@@ -333,7 +350,7 @@ final class SwitchEngine {
         if type == .tapDisabledByUserInput {
             stop()
             KeyboardDiagnostics.record(.tapDisabled)
-            onTapStopped?("Перехват клавиш остановлен. Возобновите его из меню.")
+            onTapStopped?("macOS остановила перехват клавиш. KeySwitch включит его сам через несколько секунд.")
             return pass
         }
         if type == .tapDisabledByTimeout {
@@ -349,7 +366,7 @@ final class SwitchEngine {
                 return pass
             }
             stop()
-            onTapStopped?("Перехват клавиш отключён системой. Запустите его снова из меню.")
+            onTapStopped?("macOS отключила перехват клавиш. KeySwitch включит его сам через несколько секунд.")
             return pass
         }
         if event.getIntegerValueField(.eventSourceUserData) == Typer.marker { return pass }
@@ -540,6 +557,9 @@ final class SwitchEngine {
             // (⌃Space and other layout shortcuts keep the watch.)
             if flags.contains(.maskCommand) || (115...126).contains(code) { restoreWatch = nil }
             if word.isEmpty && !untrackedToken { resetAll() } else { disregardWord() }
+            if (115...126).contains(code) && flags.intersection([.maskCommand, .maskControl, .maskAlternate]).isEmpty {
+                notifyNavigationBoundaryCheck()
+            }
             return pass
         }
         if settings.isExcluded(frontmostBundleID) {
@@ -560,6 +580,7 @@ final class SwitchEngine {
             restoreWatch?.erased += 1
             if !word.isEmpty {
                 word.removeLast()
+                if deadKeyCollapsedCount > 0 { deadKeyCollapsedCount -= 1 }
                 pendingManualTeach = nil
             } else if let p = prev, p.lang == source.lang {
                 word = p.strokes
@@ -576,6 +597,7 @@ final class SwitchEngine {
             commitPendingManualTeach()
             restoreWatch = nil
             disregardWord()
+            notifyNavigationBoundaryCheck()
             return pass
         case 36, 76: // Return (and Shift+Return): fix the word's layout first, then send Return itself.
             // Typos are never fixed here: Return can submit a message with an unchecked replacement.
@@ -586,6 +608,7 @@ final class SwitchEngine {
                 resetAll()
                 return pass
             }
+            if deadKey != nil { deadKeyCollapsedCount += 1 }
             let fixed = finishWord(source: source, terminator: .key(code, flags.intersection(.maskShift)),
                                    allowSpelling: InputPolicy.allowsAutomaticSpelling(terminator: code))
             // After Return the text may be sent: no retype-undo and no context from the previous line.
@@ -598,6 +621,11 @@ final class SwitchEngine {
                 KeyboardDiagnostics.decision(.wordDropped, "space untracked")
                 commitPendingManualTeach()
                 resetAll(); return pass
+            }
+            if let deadKey, Self.unicodeText(of: event) == deadKey {
+                // On U.S. International, Space after a trailing dead key materializes the dead key
+                // instead of inserting a space; swallowing this event means that key produced 0 chars.
+                deadKeyCollapsedCount += 1
             }
             return finishWord(source: source) ? nil : pass
         case 65...92: // A keypad digit/operator may be part of a single token.
@@ -614,6 +642,7 @@ final class SwitchEngine {
             commitPendingManualTeach()
             restoreWatch = nil
             disregardWord()
+            if (115...126).contains(code) { notifyNavigationBoundaryCheck() }
             return pass
         }
 
@@ -622,17 +651,22 @@ final class SwitchEngine {
         let current = layouts.character(stroke, layout: source.layout)
         let alternative = layouts.character(stroke, in: language.other)
         let delivered = Self.unicodeText(of: event)
-        // After a dead key the text holds both characters ("'" + "n" = "'n"); an accented
-        // composition ("'" + "e" = "é") is not the key's letter and drops the word as before.
+        // After a dead key the text holds both characters ("'" + "n" = "'n") or a single accented
+        // character ("'" + "y" = "ý" on U.S. International when typing Russian "энергия" = "'ythubz").
         let composedWithDeadKey = deadKey.map { delivered == $0 + current } ?? false
+        let collapsedDeadKeyComposition = deadKey != nil && delivered.count == 1
+            && delivered != current && delivered.first?.isWhitespace == false
+            && alternative.first?.isLetter == true
         if delivered.isEmpty, current.count == 1, current.first?.isLetter == false, !untrackedToken {
             pendingDeadKey = current
         }
-        guard current.count == 1, delivered.isEmpty || delivered == current || composedWithDeadKey else {
+        guard current.count == 1,
+              delivered.isEmpty || delivered == current || composedWithDeadKey || collapsedDeadKeyComposition else {
             KeyboardDiagnostics.decision(.wordDropped, current.count == 1 ? "char-mismatch" : "no-char")
             disregardWord()
             return pass
         }
+        if collapsedDeadKeyComposition { deadKeyCollapsedCount += 1 }
         // On some layouts the same key represents punctuation or a letter. Keep
         // it as part of the word when the other layout supplies a letter.
         let otherIsLetter = alternative.first?.isLetter == true
@@ -667,6 +701,9 @@ final class SwitchEngine {
                             allowSpelling: Bool = true) -> Bool {
         let strokes = word
         word = []
+        let collapsedDeadKeys = deadKeyCollapsedCount
+        pendingDeadKey = nil
+        deadKeyCollapsedCount = 0
         let flippedFrom = manualFlipFrom
         manualFlipFrom = nil
         pendingManualTeach = nil
@@ -744,14 +781,19 @@ final class SwitchEngine {
             if allowedBySettings, allowedByRules,
                !afterUnverifiedClick || (taught.isLayoutFlip && taught.typedWord.count >= 3) {
                 KeyboardDiagnostics.decision(.wordFinished, "fix reason=taught kind=\(kind.rawValue)")
-                var actions = replacementActions(original: curStr, replacement: taught.text)
+                let autoCap = collapsedDeadKeys == 0
+                    ? preserveAutoCapitalization(typed: curStr, replacement: taught.text)
+                    : (screenOriginal: curStr, replacement: taught.text)
+                var actions: [Typer.Action] = collapsedDeadKeys > 0
+                    ? [.backspace(max(0, curStr.count - collapsedDeadKeys)), .text(autoCap.replacement)]
+                    : replacementActions(original: autoCap.screenOriginal, replacement: autoCap.replacement)
                 actions.append(terminator)
                 perform(actions, switchingTo: switchTo) { [weak self] in
                     guard let self, self.isRunning else { return }
                     self.bumpStats()
                     self.onCorrection?(taught.typedWord, taught.word)
                 }
-                last = Correction(typedText: taught.text, originalText: curStr, from: curLang,
+                last = Correction(typedText: autoCap.replacement, originalText: curStr, from: curLang,
                                   originalWord: key, kind: kind, retroReplacements: [])
                 record(replacement: taught.word, original: taught.typedWord, lang: curLang, originalWord: key,
                        kind: kind, watchRestore: true)
@@ -791,6 +833,7 @@ final class SwitchEngine {
         let layoutAllowed = canSwitch && plan.decision.convert && !systemKeeps
             && !store.rules.blocks(currentCore, lang: curLang, kind: .layout)
         let needsConfirmation = (cautious && !plan.decision.confident)
+            || Classifier.needsConfirmation(plan, currentLang: curLang, contextLang: contextLang)
             || (afterUnverifiedClick && (!plan.decision.confident || plan.currentWord.count < 3))
         KeyboardDiagnostics.decision(.wordFinished, "\(layoutAllowed && !needsConfirmation ? "fix" : "keep") reason=\(plan.decision.reason) convert=\(plan.decision.convert) confident=\(plan.decision.confident) cautious=\(cautious) system=\(systemKeeps) canSwitch=\(canSwitch)")
         guard layoutAllowed, !needsConfirmation else {
@@ -820,7 +863,10 @@ final class SwitchEngine {
 
         // Pull previous words along ("z ghbdtn." -> "я привет.", "lf? d wtkjv" -> "да, в целом").
         // A word further back goes only after the one next to it went.
-        var newText = plan.prefix + plan.alternativeWord + plan.suffix
+        let normalizedAltWord = AutomaticCorrection.normalizeTransferredCase(
+            plan.alternativeWord, lang: target, model: classifier.models[target], rules: store.rules
+        )
+        var newText = plan.prefix + normalizedAltWord + plan.suffix
         var originalText = curStr
         var retroPairs: [(replacement: String, original: String, core: String)] = []
         if plan.prefix.isEmpty {
@@ -834,18 +880,29 @@ final class SwitchEngine {
                 guard !store.rules.blocks(prevKey, lang: curLang, kind: .layout),
                       classifier.shouldPullAlong(current: pc, alternative: pa, currentLang: curLang,
                                                  cautious: cautious) else { break }
-                newText = pa + " " + newText
+                let normalizedPrev = AutomaticCorrection.normalizeTransferredCase(
+                    pa, lang: target, model: classifier.models[target], rules: store.rules
+                )
+                newText = normalizedPrev + " " + newText
                 originalText = pc + " " + originalText
-                retroPairs.append((pa, pc, prevKey))
+                retroPairs.append((normalizedPrev, pc, prevKey))
             }
         }
 
-        var actions = replacementActions(original: originalText, replacement: newText)
+        var diffOriginal = originalText
+        if retroPairs.isEmpty, collapsedDeadKeys == 0 {
+            let autoCap = preserveAutoCapitalization(typed: originalText, replacement: newText)
+            diffOriginal = autoCap.screenOriginal
+            newText = autoCap.replacement
+        }
+        var actions: [Typer.Action] = collapsedDeadKeys > 0
+            ? [.backspace(max(0, originalText.count - collapsedDeadKeys)), .text(newText)]
+            : replacementActions(original: diffOriginal, replacement: newText)
         actions.append(terminator)
         perform(actions, switchingTo: target) { [weak self] in
             guard let self, self.isRunning else { return }
             self.bumpStats()
-            self.onCorrection?(plan.currentWord, plan.alternativeWord)
+            self.onCorrection?(plan.currentWord, normalizedAltWord)
         }
 
         last = Correction(typedText: newText, originalText: originalText,
@@ -855,7 +912,7 @@ final class SwitchEngine {
             record(replacement: retroPair.replacement, original: retroPair.original, lang: curLang,
                    originalWord: retroPair.core, kind: .layout, watchRestore: false)
         }
-        record(replacement: plan.alternativeWord, original: plan.currentWord, lang: curLang,
+        record(replacement: normalizedAltWord, original: plan.currentWord, lang: curLang,
                originalWord: currentCore, kind: .layout, watchRestore: true)
         prev = plan.alternativeWord == altStr ? (strokes, target) : nil
         return true
@@ -863,18 +920,40 @@ final class SwitchEngine {
 
     func applySpellingCorrection(original: String, replacement: String, language: Lang,
                                  kind: FixKind = .spell, word: String? = nil) -> Bool {
-        let actions = replacementActions(original: original, replacement: replacement)
+        let autoCap = preserveAutoCapitalization(typed: original, replacement: replacement)
+        let finalReplacement = autoCap.replacement
+        let actions = replacementActions(original: autoCap.screenOriginal, replacement: finalReplacement)
         perform(actions + [.key(49, [])]) { [weak self] in
             guard let self, self.isRunning else { return }
             self.bumpStats()
-            self.onCorrection?(original, replacement)
+            self.onCorrection?(original, finalReplacement)
         }
-        last = Correction(typedText: replacement, originalText: original, from: language,
+        last = Correction(typedText: finalReplacement, originalText: original, from: language,
                           originalWord: word ?? normalizeWord(original), kind: kind, retroReplacements: [])
-        record(replacement: replacement, original: original, lang: language,
+        record(replacement: finalReplacement, original: original, lang: language,
                originalWord: word ?? normalizeWord(original), kind: kind, watchRestore: true)
         prev = nil
         return true
+    }
+
+    private func preserveAutoCapitalization(typed: String, replacement: String) -> (screenOriginal: String, replacement: String) {
+        guard prev == nil, let readTextBeforeCaret, let pid = frontmostPID() else { return (typed, replacement) }
+        let typedChars = Array(typed)
+        guard let firstIdx = typedChars.firstIndex(where: \.isLetter),
+              typedChars[firstIdx].isLowercase,
+              let onScreen = readTextBeforeCaret(typed.utf16.count, pid) else { return (typed, replacement) }
+        let screenChars = Array(onScreen)
+        guard screenChars.count == typedChars.count,
+              screenChars[firstIdx].isUppercase,
+              String(screenChars[firstIdx]) == String(typedChars[firstIdx]).uppercased(),
+              zip(screenChars.enumerated(), typedChars).allSatisfy({ $0.offset == firstIdx || $0.element == $1 }) else {
+            return (typed, replacement)
+        }
+        var replChars = Array(replacement)
+        if let replIdx = replChars.firstIndex(where: \.isLetter), replChars[replIdx].isLowercase {
+            replChars.replaceSubrange(replIdx...replIdx, with: Array(String(replChars[replIdx]).uppercased()))
+        }
+        return (onScreen, String(replChars))
     }
 
     // MARK: - Recent corrections
@@ -1122,6 +1201,10 @@ final class SwitchEngine {
         }
         let target = curLang.other
         if !word.isEmpty {
+            let unpublishedDeadKey = pendingDeadKey != nil ? 1 : 0
+            let collapsed = deadKeyCollapsedCount + unpublishedDeadKey
+            pendingDeadKey = nil
+            deadKeyCollapsedCount = 0
             let original = layouts.string(word, layout: source.layout)
             let alt = layouts.hasBothLayouts ? layouts.string(word, in: target) : original
             let altMatchesCount = alt.count == word.count
@@ -1136,12 +1219,14 @@ final class SwitchEngine {
                    ?? SpellCorrector.suggestions(for: original, model: curModel, limit: 1).first {
                 let cased = SelectionCandidates.matchCase(rawFixed, to: original)
                 if cased != original {
-                    teach(typed: original, lang: curLang, result: cased, resultLang: curLang)
+                    teach(typed: original, lang: curLang, result: cased, resultLang: curLang, forceUserChoice: true)
                     record(replacement: cased, original: original, lang: curLang, kind: .spell, automatic: false)
                     word = []
                     manualFlipFrom = nil
                     pendingManualTeach = nil
-                    let actions = replacementActions(original: original, replacement: cased)
+                    let actions: [Typer.Action] = collapsed > 0
+                        ? [.backspace(max(0, original.count - collapsed)), .text(cased)]
+                        : replacementActions(original: original, replacement: cased)
                     perform(actions, switchingTo: nil) { [weak self] in
                         self?.onCorrection?(original, cased)
                     }
@@ -1152,41 +1237,72 @@ final class SwitchEngine {
                 if !layouts.hasBothLayouts { onManualFixAtCaret?() }
                 return
             }
-            let learn = shouldLearnManualFlip(original: original, from: curLang, alternative: alt, to: target)
+            let normalizedAlt = AutomaticCorrection.hasDoubleCapital(alt)
+                ? (alt.prefix(1) + alt.dropFirst().lowercased()) : alt
+            let learn = shouldLearnManualFlip(original: original, from: curLang, alternative: normalizedAlt, to: target)
             if manualFlipFrom == target {
                 pendingManualTeach = nil
                 manualFlipFrom = nil
-                store.removeTaughtFix(alt, lang: target)
+                store.removeTaughtFix(normalizedAlt, lang: target)
                 store.removeTaughtFix(original, lang: curLang)
             } else {
                 // The word is not finished yet: remember it when it ends (Space or click/Tab/navigation).
                 if manualFlipFrom == nil { manualFlipFrom = curLang }
-                pendingManualTeach = (original, curLang, alt, target)
+                pendingManualTeach = (original, curLang, normalizedAlt, target)
             }
-            record(replacement: alt, original: original, lang: curLang, kind: .layout, automatic: false)
-            perform([.backspace(word.count), .text(alt)], switchingTo: target) { [weak self] in
+            record(replacement: normalizedAlt, original: original, lang: curLang, kind: .layout, automatic: false)
+            perform([.backspace(max(0, word.count - collapsed)), .text(normalizedAlt)], switchingTo: target) { [weak self] in
                 guard let self else { return }
-                if learn { self.learnPositive(alt, lang: target) }
-                self.onCorrection?(original, alt)
+                if learn { self.learnPositive(normalizedAlt, lang: target) }
+                self.onCorrection?(original, normalizedAlt)
             }
-            return
-        }
-        guard layouts.hasBothLayouts else {
-            onManualFixAtCaret?()
             return
         }
         if let p = prev, p.lang == curLang {
-            let alt = layouts.string(p.strokes, in: target)
             let original = layouts.string(p.strokes, layout: source.layout)
-            guard original.count == p.strokes.count, alt.count == p.strokes.count, original != alt else { return }
-            let learn = shouldLearnManualFlip(original: original, from: curLang, alternative: alt, to: target)
+            let alt = layouts.hasBothLayouts ? layouts.string(p.strokes, in: target) : original
+            let altMatchesCount = alt.count == p.strokes.count
+            let classifierConverts = layouts.hasBothLayouts && altMatchesCount
+                && (classifier?.decide(current: original, alternative: alt, currentLang: curLang).convert == true)
+            let altCore = classifier?.models[target]?.core(normalizeWord(alt)) ?? ""
+            let altKnown = layouts.hasBothLayouts && altMatchesCount
+                && (classifier?.models[target]?.score(altCore) != nil)
+            if original.count == p.strokes.count, let classifier, let curModel = classifier.models[curLang],
+               !classifierConverts, !altKnown,
+               let rawFixed = SpellCorrector.correction(for: original, alternative: alt, model: curModel, other: classifier.models[target])
+                   ?? SpellCorrector.suggestions(for: original, model: curModel, limit: 1).first {
+                let cased = SelectionCandidates.matchCase(rawFixed, to: original)
+                if cased != original {
+                    teach(typed: original, lang: curLang, result: cased, resultLang: curLang, forceUserChoice: true)
+                    record(replacement: cased, original: original, lang: curLang, kind: .spell, automatic: false)
+                    prev = nil
+                    let matchingPrefix = zip(original, cased).prefix(while: { $0.0 == $0.1 }).count
+                    let eraseCount = (original.count - matchingPrefix) + 1
+                    let actions: [Typer.Action] = [
+                        .backspace(eraseCount),
+                        .text(String(cased.dropFirst(matchingPrefix))),
+                        .key(49, []),
+                    ]
+                    perform(actions, switchingTo: nil) { [weak self] in
+                        self?.onCorrection?(original, cased)
+                    }
+                    return
+                }
+            }
+            guard layouts.hasBothLayouts, original.count == p.strokes.count, alt.count == p.strokes.count, original != alt else {
+                if !layouts.hasBothLayouts { onManualFixAtCaret?() }
+                return
+            }
+            let normalizedAlt = AutomaticCorrection.hasDoubleCapital(alt)
+                ? (alt.prefix(1) + alt.dropFirst().lowercased()) : alt
+            let learn = shouldLearnManualFlip(original: original, from: curLang, alternative: normalizedAlt, to: target)
             // Before recording this flip: switching back a replaced word is an undo, not a lesson.
-            noteManualFlip(shown: original, lang: curLang, flipped: alt, target: target)
-            record(replacement: alt, original: original, lang: curLang, kind: .layout, automatic: false)
-            perform([.backspace(p.strokes.count + 1), .text(alt), .key(49, [])], switchingTo: target) { [weak self] in
+            noteManualFlip(shown: original, lang: curLang, flipped: normalizedAlt, target: target)
+            record(replacement: normalizedAlt, original: original, lang: curLang, kind: .layout, automatic: false)
+            perform([.backspace(p.strokes.count + 1), .text(normalizedAlt), .key(49, [])], switchingTo: target) { [weak self] in
                 guard let self else { return }
-                if learn { self.learnPositive(alt, lang: target) }
-                self.onCorrection?(original, alt)
+                if learn { self.learnPositive(normalizedAlt, lang: target) }
+                self.onCorrection?(original, normalizedAlt)
             }
             prev = (p.strokes, target)
             return
@@ -1250,13 +1366,13 @@ final class SwitchEngine {
             remember(r, source: .undo)
             return
         }
-        teach(typed: shown, lang: lang, result: flipped, resultLang: target)
+        teach(typed: shown, lang: lang, result: flipped, resultLang: target, forceUserChoice: true)
     }
 
     /// You changed `typed` (typed in `lang`) into `result` yourself: make the same change
     /// automatically the next time this word is typed. Returns false when it is not remembered.
     @discardableResult
-    func teach(typed: String, lang: Lang, result: String, resultLang: Lang) -> Bool {
+    func teach(typed: String, lang: Lang, result: String, resultLang: Lang, forceUserChoice: Bool = false) -> Bool {
         let a = Array(typed), b = Array(result)
         var typedWord = typed, resultWord = result
         if a.count == b.count {
@@ -1285,7 +1401,12 @@ final class SwitchEngine {
         let typedScore = classifier?.models[lang]?.score(word) ?? 99
         let leansOther = typedScore < 5.0
             && classifier?.leansTowardOther(current: typedWord, alternative: resultWord, currentLang: lang) == true
-        guard !typedKnown || resultKnown || leansOther else { return false }
+        let resultCore = model.core(fixed)
+        let plausibleUserTarget = forceUserChoice
+            && model.vowels.contains(where: { resultCore.contains($0) })
+            && (typedScore < 4.5 || model.ngramScore(resultCore) >= -2.5)
+        guard !typedKnown || resultKnown || leansOther || plausibleUserTarget else { return false }
+        if forceUserChoice { learnPositive(resultWord, lang: resultLang) }
         var blocked = [word]
         if let core = classifier?.models[lang]?.core(word), core != word { blocked.append(core) }
         for w in blocked {

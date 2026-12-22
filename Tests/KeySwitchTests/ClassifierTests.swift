@@ -301,4 +301,82 @@ final class ClassifierTests: XCTestCase {
             XCTAssertTrue(!plan.decision.convert || InputPolicy.blocksAutomaticCorrection(typed, plan: plan), typed)
         }
     }
+
+    func testRussianWordsAndCapsAbbreviationsNeverFlipIntoPunctuationOrVowellessJunk() throws {
+        let c = try classifier()
+        for (typed, alt) in [
+            ("быол", ",sjk"), ("тееб", "ntt,"), ("веб", "dt,"), ("пож", "gj;"),
+            ("МСБ", "VC<"), ("ТЗ", "NP"), ("Слава,Ю", "Ckfdf?>"),
+            ("финале,Ю", "abyfkt?>"), ("пиьсл", "gbmck"),
+        ] {
+            XCTAssertFalse(c.decide(current: typed, alternative: alt, currentLang: .ru).convert, typed)
+        }
+        for (typed, alt) in [("'ne", "эту"), ("dc.", "всю")] {
+            let d = c.decide(current: typed, alternative: alt, currentLang: .en)
+            XCTAssertTrue(d.convert && d.confident, typed)
+        }
+        XCTAssertTrue(c.shouldPullAlong(current: "dj", alternative: "во", currentLang: .en, cautious: true))
+
+        // RussianWin comma ('?' -> ',') with wrong-layout typo ("ghbdnt?" -> "привте," -> "привет,").
+        let ruWinTypo = c.plan(current: "ghbdnt?", alternative: "привте,", currentLang: .en)
+        let fixed = try XCTUnwrap(AutomaticCorrection.layoutWithSpelling(ruWinTypo, currentLang: .en,
+                                                                         classifier: c, rules: RuleBook()))
+        XCTAssertEqual(fixed.prefix + fixed.alternativeWord + fixed.suffix, "привет,")
+    }
+
+    func testCaseFixesGluedWordSplitsAndShortNameProtection() throws {
+        let c = try classifier()
+        for (typed, expected) in [
+            ("ЧТо", "Что"), ("пРивет", "Привет"), ("ПРевет", "Привет"), ("пРевет", "Привет"),
+            ("унас", "у нас"), ("Унас", "У нас"), ("нетолько", "не только"),
+            ("выставитьв", "выставить в"), ("функцияв", "функция в"),
+        ] {
+            XCTAssertEqual(russianSpelling(typed, c), expected, typed)
+        }
+        XCTAssertEqual(AutomaticCorrection.normalizeTransferredCase("ПРивет", lang: .ru,
+                                                                     model: c.models[.ru], rules: RuleBook()), "Привет")
+        XCTAssertEqual(AutomaticCorrection.normalizeTransferredCase("ЧТо", lang: .ru,
+                                                                     model: c.models[.ru], rules: RuleBook()), "Что")
+        // Short capitalized names and real verb/participle forms must stay untouched.
+        for word in ["Леши", "сверить", "выставив"] {
+            XCTAssertNil(russianSpelling(word, c), word)
+        }
+    }
+
+    func testLearnedWordsAreNeverTypoFixTargets() throws {
+        let c = try classifier()
+        let ru = try XCTUnwrap(c.models[.ru])
+        // Typos and names that were learned from manual corrections.
+        for word in ["зурбаткин", "отвтеила", "спасибо"] { c.learn(word, lang: .ru) }
+        XCTAssertNil(russianSpelling("Зубраткин", c))
+        XCTAssertFalse(russianSpelling("отвтеил", c) == "отвтеила")
+        XCTAssertNil(ru.spellingScore("зурбаткин"))
+        XCTAssertNotNil(ru.score("зурбаткин"))
+        // A dictionary word stays a target after it is learned.
+        XCTAssertEqual(russianSpelling("спосибо", c), "спасибо")
+    }
+
+    func testAcronymEndingsPrepositionsAndCommonShortWords() throws {
+        let c = try classifier()
+        for word in ["ИИшка", "ИИшное", "ИИшный"] { XCTAssertNil(russianSpelling(word, c), word) }
+        for (typed, expected) in [("вБенидорм", "в Бенидорм"), ("кВалере", "к Валере"), ("вМоскве", "в Москве"),
+                                  ("Хоршо", "Хорошо"), ("пРивет", "Привет"), ("сПасибо", "Спасибо"),
+                                  ("вСегда", "Всегда"), ("оКсана", "Оксана"), ("кОгда", "Когда")] {
+            XCTAssertEqual(russianSpelling(typed, c), expected, typed)
+        }
+        XCTAssertNil(russianSpelling("Леши", c))
+    }
+
+    func testShortRussianTokensNeedConfirmationEvenInAutomaticMode() throws {
+        let c = try classifier()
+        func asks(_ typed: String, _ lang: Lang, context: Lang? = nil) -> Bool {
+            let plan = c.plan(current: typed, alternative: SelfTest.flip(typed, to: lang.other),
+                              currentLang: lang, contextLang: context)
+            return !plan.decision.convert || Classifier.needsConfirmation(plan, currentLang: lang, contextLang: context)
+        }
+        for word in ["тег", "нв", "лда", "гиг", "тыщ", "аааааа"] { XCTAssertTrue(asks(word, .ru), word) }
+        for word in ["ащк", "щл", "ыйд", "руддщ"] { XCTAssertFalse(asks(word, .ru), word) }
+        XCTAssertFalse(asks("ище", .ru, context: .en), "the previous word was typed in the wrong layout too")
+        XCTAssertFalse(asks("Rbh", .en))
+    }
 }
